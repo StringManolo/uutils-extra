@@ -470,8 +470,8 @@ fn print_help() {
            -print0             Print paths separated by NUL\n\
            -ls                 ls-style listing\n\
            -delete             Delete matching files (implies -depth)\n\
-           -exec CMD {} \\;     Run CMD per file\n\
-           -exec CMD {} +      Batch CMD with all files\n\
+           -exec CMD {{}} \\;     Run CMD per file\n\
+           -exec CMD {{}} +      Batch CMD with all files\n\
          Global options:\n\
            -maxdepth N         Maximum directory depth\n\
            -mindepth N         Minimum directory depth\n\
