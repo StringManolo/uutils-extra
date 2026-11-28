@@ -357,20 +357,76 @@ impl Editor {
     fn open_buffer(&mut self,path:PathBuf){let path=normalize_path(&path);match Buffer::open(path.clone()){Ok(b)=>{if self.buffers.iter().any(|x|x.path.as_ref()==Some(&path)){let i=self.buffers.iter().position(|x|x.path.as_ref()==Some(&path)).unwrap();self.switch_buffer(i);}else{self.buffers.push(b);let idx=self.buffers.len()-1;if let Some(p)=self.buffers[idx].path.clone(){self.buffers[idx].lock=acquire_lock(&p);if self.buffers[idx].lock.is_none(){self.msg("Warning: recovery lock unavailable for this buffer");}}self.switch_buffer(idx);self.offer_recovery();}},Err(e)=>self.msg(format!("Cannot open {}: {e}",path.display()))}}
     fn switch_buffer(&mut self,i:usize){if i>=self.buffers.len(){return;}self.current=i;let dirty=if self.buf().dirty{" [modified; retained]"}else{""};let path=self.current_path();self.msg(format!("Buffer {}: {}{}",i+1,path,dirty));}
     fn quit(&mut self,force:bool){if !force&&self.buffers.iter().any(|b|b.dirty){self.msg("Unsaved buffers. Save them, or use :q! to discard explicitly");return;}if force&&self.buffers.iter().any(|b|b.dirty){self.msg("Discard unsaved buffer changes and exit? Recovery files will be preserved. [y/N]");let answer=self.prompt("Confirm :q! (y/N): ");if !answer.eq_ignore_ascii_case("y"){self.msg("Quit cancelled; buffers and recovery files preserved");return;}}self.force_quit=force;self.running=false;}
-    fn delete_range(&mut self,mut ay:usize,mut ax:usize,mut by:usize,mut bx:usize){if (ay,ax)>(by,bx){std::mem::swap(&mut ay,&mut by);std::mem::swap(&mut ax,&mut bx);}let n=self.buf().lines.len();if ay>=n||by>=n{return;}let mut yank=Vec::new();for y in ay..=by{let l=&self.buf().lines[y];let a=if y==ay{ax.min(l.len())}else{0};let z=if y==by{(bx+1).min(l.len())}else{l.len()};yank.push(l[a..z.max(a)].to_vec());}self.save_undo();let b=self.buf_mut();b.yank=yank;b.yank_linewise=false;if ay==by{let end=(bx+1).min(b.lines[ay].len());b.lines[ay].drain(ax.min(end)..end);}else{b.lines[ay].truncate(ax.min(
+    
+fn delete_range(
+    &mut self,
+    mut ay: usize,
+    mut ax: usize,
+    mut by: usize,
+    mut bx: usize,
+) {
+    if (ay, ax) > (by, bx) {
+        std::mem::swap(&mut ay, &mut by);
+        std::mem::swap(&mut ax, &mut bx);
+    }
+
+    let n = self.buf().lines.len();
+    if ay >= n || by >= n {
+        return;
+    }
+
+    let mut yank = Vec::new();
+
+    for y in ay..=by {
+        let line = &self.buf().lines[y];
+
+        let start = if y == ay {
+            ax.min(line.len())
+        } else {
+            0
+        };
+
+        let end = if y == by {
+            (bx + 1).min(line.len())
+        } else {
+            line.len()
+        };
+
+        yank.push(line[start..end.max(start)].to_vec());
+    }
+
+    self.save_undo();
+
+    let b = self.buf_mut();
+    b.yank = yank;
+    b.yank_linewise = false;
+
+    if ay == by {
+        let end = (bx + 1).min(b.lines[ay].len());
+        b.lines[ay].drain(ax.min(end)..end);
+    } else {
+        // Capturar la parte final antes de modificar la primera línea.
+        let keep = ax.min(b.lines[ay].len());
+        let last_len = b.lines[by].len();
+        let tail_start = (bx + 1).min(last_len);
+        let tail = b.lines[by][tail_start..].to_vec();
+
+        // Unir la primera línea con la parte no eliminada de la última.
+        b.lines[ay].truncate(keep);
+        b.lines[ay].extend(tail);
+
+        // Eliminar las líneas intermedias y la última original.
+        b.lines.drain(ay + 1..=by);
+    }
+
+    b.y = ay;
+    let new_len = b.lines[ay].len();
+    b.x = ax.min(new_len.saturating_sub(1));
+
+    b.changed();
+}
 
 
-            /*b.lines[ay].len()));let tail=b.lines[by][(bx+1).min(b.lines[by].len())..].to_vec();*/
-
-            let keep = ax.min(b.lines[ay].len());
-b.lines[ay].truncate(keep);
-
-let by_len = b.lines[by].len();
-let tail = b.lines[by][(bx + 1).min(by_len)..].to_vec();
-
-
-
-    b.lines[ay].extend(tail);b.lines.drain(ay+1..=by);}b.y=ay;let new_len=b.lines[ay].len();b.x=ax.min(new_len.saturating_sub(1));b.changed();}
     fn delete_range_exclusive(&mut self,sy:usize,sx:usize,ey:usize,ex:usize){if sy>=self.buf().lines.len()||ey>=self.buf().lines.len()||(sy, sx)>=(ey,ex){return;}self.save_undo();let b=self.buf_mut();let mut yank=Vec::new();for y in sy..=ey{let l=&b.lines[y];let a=if y==sy{sx.min(l.len())}else{0};let z=if y==ey{ex.min(l.len())}else{l.len()};yank.push(l[a..z.max(a)].to_vec());}b.yank=yank;b.yank_linewise=false;if sy==ey{let end=ex.min(b.lines[sy].len());b.lines[sy].drain(sx..end);}else{let start=sx.min(b.lines[sy].len());b.lines[sy].truncate(start);let tail=b.lines[ey][ex.min(b.lines[ey].len())..].to_vec();b.lines[sy].extend(tail);b.lines.drain(sy+1..=ey);}b.y=sy;b.x=sx.min(b.lines[sy].len().saturating_sub(1));b.changed();}
     fn delete_to_mouse(&mut self,x:usize,y:usize){let nw=if self.number{self.buf().lines.len().to_string().len()+2}else{0};let ty=self.buf().row_off+y;if ty<self.buf().lines.len(){let tx=screen_char_at(&self.buf().lines[ty],self.buf().col_off,x.saturating_sub(nw));let(y0,x0)=(self.buf().y,self.buf().x);self.delete_range(y0,x0,ty,tx);}}
     fn operator_delete(&mut self,motion:char){let y=self.buf().y;let x=self.buf().x;match motion{'w'=>{let lines=&self.buf().lines;let mut clone_y=y;let mut clone_x=x;while clone_y<lines.len()&&clone_x<lines[clone_y].len()&&(lines[clone_y][clone_x].is_alphanumeric()||lines[clone_y][clone_x]=='_'){clone_x+=1;}while clone_y<lines.len(){while clone_x<lines[clone_y].len()&&!lines[clone_y][clone_x].is_alphanumeric()&&lines[clone_y][clone_x]!='_'{clone_x+=1;}if clone_x<lines[clone_y].len(){break;}clone_y+=1;clone_x=0;}if clone_y>=lines.len(){clone_y=lines.len()-1;clone_x=lines[clone_y].len();}self.delete_range_exclusive(y,x,clone_y,clone_x);},'0'=>{if x>0{self.save_undo_edit();let b=self.buf_mut();b.yank=vec![b.lines[y][..x].to_vec()];b.yank_linewise=false;b.lines[y].drain(..x);b.x=0;b.changed();}},'$'=>{self.save_undo();let b=self.buf_mut();b.yank=vec![b.lines[y][x..].to_vec()];b.yank_linewise=false;b.lines[y].truncate(x);b.x=b.x.min(b.len().saturating_sub(1));b.changed();},'G'=>{let end=self.buf().lines.len()-1;self.delete_lines(y,end)},'g'=>self.delete_lines(0,y),_=>self.msg("Unsupported d motion")}}
