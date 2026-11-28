@@ -477,7 +477,7 @@ fn print_help() {
            -mindepth N         Minimum directory depth\n\
            -depth              Post-order traversal\n\
            -help               Display this help\n\
-           -version            Display version",
+           -version            Display version: {}",
         VERSION
     );
 }

@@ -1242,7 +1242,7 @@ impl Editor {
                 self.status = "Use :q to quit".into();
             }
 
-            Key::Char('h') => self.move_left(),
+            // Duplicated? Key::Char('h') => self.move_left(),
 
             Key::Char('v') => {
                 self.status = "Visual mode is not implemented".into();
