@@ -1,9 +1,14 @@
 [package]
 name = "uutils-extra"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2024"
 
+[features]
+default = []
+syntax = ["dep:syntect"]
+
 [dependencies]
+syntect = { version = "5.3", default-features = true, features = ["default-fancy"], optional = true }
 regex = "1"
 libc = "0.2"
 goblin = "0.8"
