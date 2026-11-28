@@ -1,896 +1,306 @@
-
 use regex::{Regex, RegexBuilder};
 use std::env;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone)]
-enum Address {
-    Line(usize),
-    Regex(Regex),
-    Last,
-}
-
+enum Address { Line(usize), Last, Regex(Regex) }
 #[derive(Clone)]
-struct Range {
-    first: Address,
-    last: Address,
-}
-
-#[derive(Clone)]
-enum Selector {
-    All,
-    Single(Address),
-    Range(Range),
-}
-
+enum Selector { All, One(Address), Range(Address, Address), Neg(Box<Selector>) }
 #[derive(Clone)]
 enum Command {
-    Substitute {
-        regex: Regex,
-        replacement: String,
-        global: bool,
-        nth: usize,
-    },
-    Delete,
-    Print,
-    Quit,
-    Append(String),
-    Insert(String),
-    Change(String),
-    Number,
-    Translate {
-        from: Vec<char>,
-        to: Vec<char>,
-    },
+    Substitute { re: Regex, replacement: String, global: bool, nth: usize },
+    Delete, Print, PrintFirst, Quit(Option<i32>), Append(String), Insert(String), Change(String),
+    Number, Translate(Vec<char>, Vec<char>),
 }
-
 #[derive(Clone)]
-struct ScriptCommand {
-    selector: Selector,
-    command: Command,
-    range_active: bool,
-}
+struct ScriptCommand { selector: Selector, command: Command, active: bool, change_done: bool }
+#[derive(Default)]
+struct Options { quiet: bool, extended: bool, in_place: Option<String>, expressions: Vec<String>, script_files: Vec<String>, files: Vec<String> }
+#[derive(Clone)]
+struct InputLine { text: String, newline: bool }
 
-struct Options {
-    quiet: bool,
-    extended: bool,
-    in_place: bool,
-    expressions: Vec<String>,
-    script_files: Vec<String>,
-    files: Vec<String>,
-}
-
-pub fn main() {
-    std::process::exit(run());
-}
+pub fn main() { std::process::exit(run()); }
 
 fn run() -> i32 {
-    let mut opt = Options {
-        quiet: false,
-        extended: false,
-        in_place: false,
-        expressions: Vec::new(),
-        script_files: Vec::new(),
-        files: Vec::new(),
-    };
-
-    if let Err(e) = parse_args(&mut opt) {
-        eprintln!("sed: {e}");
-        return 2;
-    }
-
+    let mut opt = Options::default();
+    if let Err(e) = parse_args(&mut opt) { eprintln!("sed: {e}"); return 2; }
     let mut scripts = opt.expressions.clone();
+    for f in &opt.script_files {
+        match fs::read_to_string(f) { Ok(s) => scripts.push(s), Err(e) => { eprintln!("sed: {f}: {e}"); return 2; } }
+    }
+    if scripts.is_empty() { eprintln!("sed: missing script"); return 2; }
+    let source = scripts.join("\n");
+    let parsed = match parse_script(&source, opt.extended) { Ok(v) => v, Err(e) => { eprintln!("sed: {e}"); return 2; } };
+    if opt.in_place.is_some() && opt.files.is_empty() { eprintln!("sed: -i requires input files"); return 2; }
+    if opt.in_place.is_some() && opt.files.iter().any(|f| f == "-") { eprintln!("sed: cannot edit standard input in place"); return 2; }
 
-    for filename in &opt.script_files {
-        match fs::read_to_string(filename) {
-            Ok(data) => scripts.push(data),
-            Err(e) => {
-                eprintln!("sed: {filename}: {e}");
-                return 2;
+    if opt.in_place.is_some() {
+        let suffix = opt.in_place.as_deref().unwrap_or("");
+        for file in &opt.files {
+            let data = match fs::read(file) { Ok(v) => v, Err(e) => { eprintln!("sed: {file}: {e}"); return 2; } };
+            let lines = split_lines(&data);
+            let output = process(&lines, &parsed, opt.quiet);
+            if !suffix.is_empty() {
+                let backup = format!("{file}{suffix}");
+                if let Err(e) = fs::copy(file, &backup) { eprintln!("sed: {backup}: {e}"); return 2; }
             }
+            if let Err(e) = atomic_write(file, output.as_bytes()) { eprintln!("sed: {file}: {e}"); return 2; }
         }
+        return 0;
     }
 
-    if scripts.is_empty() {
-        eprintln!("sed: missing script");
-        return 2;
-    }
-
-    let script = scripts.join("\n");
-
-    let commands = match parse_script(&script, opt.extended) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("sed: {e}");
-            return 2;
-        }
-    };
-
-    let mut input = String::new();
-
+    let mut lines = Vec::new();
     if opt.files.is_empty() {
-        if let Err(e) = io::stdin().read_to_string(&mut input) {
-            eprintln!("sed: stdin: {e}");
-            return 2;
-        }
+        let mut data = Vec::new();
+        if let Err(e) = io::stdin().read_to_end(&mut data) { eprintln!("sed: stdin: {e}"); return 2; }
+        lines = split_lines(&data);
     } else {
-        for filename in &opt.files {
-            if filename == "-" {
-                if let Err(e) = io::stdin().read_to_string(&mut input) {
-                    eprintln!("sed: stdin: {e}");
-                    return 2;
-                }
-            } else {
-                match fs::read_to_string(filename) {
-                    Ok(data) => input.push_str(&data),
-                    Err(e) => {
-                        eprintln!("sed: {filename}: {e}");
-                        return 2;
-                    }
-                }
-            }
+        for file in &opt.files {
+            let mut data = Vec::new();
+            let result = if file == "-" { io::stdin().read_to_end(&mut data).map(|_| ()) } else { fs::File::open(file).and_then(|mut f| f.read_to_end(&mut data).map(|_| ())) };
+            if let Err(e) = result { eprintln!("sed: {file}: {e}"); return 2; }
+            lines.extend(split_lines(&data));
         }
     }
-
-    let lines: Vec<String> = input
-        .split_inclusive('\n')
-        .map(|s| s.strip_suffix('\n').unwrap_or(s).to_string())
-        .collect();
-
-    if opt.in_place {
-        if opt.files.is_empty() {
-            eprintln!("sed: -i requires input files");
-            return 2;
-        }
-
-        for filename in &opt.files {
-            if filename == "-" {
-                eprintln!("sed: cannot edit standard input in place");
-                return 2;
-            }
-        }
-
-        // Input was already read; output is written back to each file
-        // only when there is a single input file.
-        if opt.files.len() != 1 {
-            eprintln!("sed: this implementation supports -i with one file at a time");
-            return 2;
-        }
-    }
-
-    let output = process(&lines, &commands, opt.quiet);
-
-    if opt.in_place {
-        if let Err(e) = fs::write(&opt.files[0], output) {
-            eprintln!("sed: {}: {}", opt.files[0], e);
-            return 2;
-        }
-    } else {
-        print!("{output}");
-    }
-
+    print!("{}", process(&lines, &parsed, opt.quiet));
     0
 }
 
-// -----------------------------------------------------------------------------
-// ARGUMENTS
-// -----------------------------------------------------------------------------
+fn atomic_write(path: &str, data: &[u8]) -> io::Result<()> {
+    let p = Path::new(path);
+    let tmp = p.with_extension(format!("sed-tmp-{}", std::process::id()));
+    { let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?; f.write_all(data)?; f.sync_all()?; }
+    fs::rename(&tmp, p)
+}
 
-fn parse_args(opt: &mut Options) -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut i = 0;
-    let mut script_found = false;
+fn split_lines(data: &[u8]) -> Vec<InputLine> {
+    if data.is_empty() { return Vec::new(); }
+    let mut out = Vec::new(); let mut start = 0;
+    for (i, b) in data.iter().enumerate() { if *b == b'\n' { out.push(InputLine { text: String::from_utf8_lossy(&data[start..i]).into_owned(), newline: true }); start = i + 1; } }
+    if start < data.len() { out.push(InputLine { text: String::from_utf8_lossy(&data[start..]).into_owned(), newline: false }); }
+    out
+}
 
-    while i < args.len() {
-        let arg = &args[i];
-
-        match arg.as_str() {
-            "-h" | "--help" => {
-                help();
-                std::process::exit(0);
-            }
-
-            "-V" | "--version" => {
-                println!("sed {}", VERSION);
-                std::process::exit(0);
-            }
-
-            "-n" | "--quiet" | "--silent" => {
-                opt.quiet = true;
-            }
-
-            "-E" | "-r" | "--regexp-extended" => {
-                opt.extended = true;
-            }
-
-            "-i" | "--in-place" => {
-                opt.in_place = true;
-            }
-
-            "-e" => {
-                i += 1;
-                let expr = args.get(i)
-                    .ok_or("-e requires an expression")?;
-
-                opt.expressions.push(expr.clone());
-                script_found = true;
-            }
-
-            "-f" => {
-                i += 1;
-                let file = args.get(i)
-                    .ok_or("-f requires a script file")?;
-
-                opt.script_files.push(file.clone());
-                script_found = true;
-            }
-
-            "--" => {
-                i += 1;
-
-                while i < args.len() {
-                    if !script_found {
-                        opt.expressions.push(args[i].clone());
-                        script_found = true;
-                    } else {
-                        opt.files.push(args[i].clone());
-                    }
-
-                    i += 1;
-                }
-
-                break;
-            }
-
-            s if s.starts_with("-e") && s.len() > 2 => {
-                opt.expressions.push(s[2..].to_string());
-                script_found = true;
-            }
-
-            s if s.starts_with("-f") && s.len() > 2 => {
-                opt.script_files.push(s[2..].to_string());
-                script_found = true;
-            }
-
-            s if s.starts_with('-') && s != "-" => {
-                return Err(format!("unknown option: {s}"));
-            }
-
-            _ if !script_found => {
-                opt.expressions.push(arg.clone());
-                script_found = true;
-            }
-
-            _ => {
-                opt.files.push(arg.clone());
-            }
+fn parse_args(o: &mut Options) -> Result<(), String> {
+    let a: Vec<String> = env::args().skip(1).collect(); let mut i = 0; let mut have_script = false;
+    while i < a.len() {
+        let s = &a[i];
+        match s.as_str() {
+            "--" => { i += 1; while i < a.len() { if !have_script { o.expressions.push(a[i].clone()); have_script = true; } else { o.files.push(a[i].clone()); } i += 1; } break; }
+            "-n" | "--quiet" | "--silent" => o.quiet = true,
+            "-E" | "-r" | "--regexp-extended" => o.extended = true,
+            "-i" | "--in-place" => o.in_place = Some(String::new()),
+            "-e" => { i += 1; let v = a.get(i).ok_or("-e requires an expression")?; o.expressions.push(v.clone()); have_script = true; }
+            "-f" => { i += 1; let v = a.get(i).ok_or("-f requires a script file")?; o.script_files.push(v.clone()); have_script = true; }
+            "-h" | "--help" => { help(); std::process::exit(0); }
+            "-V" | "--version" => { println!("sed {}", VERSION); std::process::exit(0); }
+            x if x.starts_with("-i") && x.len() > 2 => o.in_place = Some(x[2..].to_string()),
+            x if x.starts_with("-e") && x.len() > 2 => { o.expressions.push(x[2..].to_string()); have_script = true; }
+            x if x.starts_with("-f") && x.len() > 2 => { o.script_files.push(x[2..].to_string()); have_script = true; }
+            x if x.starts_with('-') && x != "-" => return Err(format!("unknown option: {x}")),
+            _ if !have_script => { o.expressions.push(s.clone()); have_script = true; }
+            _ => o.files.push(s.clone()),
         }
-
         i += 1;
     }
-
     Ok(())
 }
 
-// -----------------------------------------------------------------------------
-// SCRIPT PARSER
-// -----------------------------------------------------------------------------
-
-fn parse_script(
-    script: &str,
-    extended: bool,
-) -> Result<Vec<ScriptCommand>, String> {
-    let mut result = Vec::new();
-
-    for raw in script.split(';') {
-        let raw = raw.trim();
-
-        if raw.is_empty() {
+// Split commands only at unescaped top-level separators; delimiters inside s/// and y/// are preserved.
+fn split_script(src: &str) -> Vec<String> {
+    let mut out = Vec::new(); let mut cur = String::new(); let mut escaped = false; let mut delim: Option<char> = None; let mut command = ' ';
+    for c in src.chars() {
+        if let Some(d) = delim {
+            cur.push(c);
+            if escaped { escaped = false; } else if c == '\\' { escaped = true; } else if c == d { delim = None; }
             continue;
         }
-
-        let (selector, expression) = parse_selector(raw, extended)?;
-
-        let command = parse_command(expression, extended)?;
-
-        result.push(ScriptCommand {
-            selector,
-            command,
-            range_active: false,
-        });
+        if escaped { cur.push(c); escaped = false; continue; }
+        if c == '\\' { cur.push(c); escaped = true; continue; }
+        if command == ' ' && matches!(c, 's' | 'y') { command = c; cur.push(c); continue; }
+        if command != ' ' && cur.chars().count() == 1 { delim = Some(c); cur.push(c); continue; }
+        if c == ';' || c == '\n' { if !cur.trim().is_empty() { out.push(cur.trim().to_string()); } cur.clear(); command = ' '; }
+        else { cur.push(c); if !c.is_whitespace() && command == ' ' { /* command is parsed below */ } }
     }
-
-    Ok(result)
+    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+    out
 }
 
-fn parse_selector<'a>(
-    input: &'a str,
-    extended: bool,
-) -> Result<(Selector, &'a str), String> {
-    let input = input.trim_start();
-
-    if input.is_empty() {
-        return Err("empty expression".into());
+fn parse_script(src: &str, extended: bool) -> Result<Vec<ScriptCommand>, String> {
+    let mut out = Vec::new();
+    for raw in split_script(src) {
+        let (selector, expr) = parse_selector(&raw, extended)?;
+        let command = parse_command(expr.trim(), extended)?;
+        out.push(ScriptCommand { selector, command, active: false, change_done: false });
     }
-
-    if !input.starts_with('/') &&
-        !input.starts_with('$') &&
-        !input.chars().next().unwrap().is_ascii_digit()
-    {
-        return Ok((Selector::All, input));
-    }
-
-    let (first, consumed) = parse_address(input, extended)?;
-
-    let remaining = &input[consumed..];
-
-    if let Some(rest) = remaining.strip_prefix(',') {
-        let (last, used) = parse_address(rest, extended)?;
-
-        Ok((
-            Selector::Range(Range { first, last }),
-            &rest[used..],
-        ))
-    } else {
-        Ok((Selector::Single(first), remaining))
-    }
+    Ok(out)
 }
 
-fn parse_address(
-    input: &str,
-    extended: bool,
-) -> Result<(Address, usize), String> {
-    if input.starts_with('$') {
-        return Ok((Address::Last, 1));
-    }
-
-    if let Some(rest) = input.strip_prefix('/') {
-        let (pattern, used) = read_delimited(rest, '/')?;
-
-        let regex = build_regex(&pattern, extended)?;
-
-        return Ok((Address::Regex(regex), used + 2));
-    }
-
-    let end = input.find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(input.len());
-
-    if end == 0 {
-        return Err("invalid address".into());
-    }
-
-    let number = input[..end]
-        .parse::<usize>()
-        .map_err(|_| "invalid line number")?;
-
-    if number == 0 {
-        return Err("line address must be greater than zero".into());
-    }
-
-    Ok((Address::Line(number), end))
+fn parse_selector<'a>(s: &'a str, ext: bool) -> Result<(Selector, &'a str), String> {
+    let s = s.trim_start(); let (neg, s) = if let Some(v) = s.strip_prefix('!') { (true, v.trim_start()) } else { (false, s) };
+    if s.is_empty() { return Err("missing command".into()); }
+    let starts_addr = s.starts_with('$') || s.starts_with('/') || s.as_bytes()[0].is_ascii_digit();
+    let (sel, rest) = if !starts_addr { (Selector::All, s) } else {
+        let (a, n) = parse_address(s, ext)?; let r = &s[n..];
+        if let Some(r2) = r.strip_prefix(',') { let (b, used) = parse_address(r2, ext)?; (Selector::Range(a, b), &r2[used..]) }
+        else { (Selector::One(a), r) }
+    };
+    Ok((if neg { Selector::Neg(Box::new(sel)) } else { sel }, rest.trim_start()))
 }
 
-fn read_delimited(
-    input: &str,
-    delimiter: char,
-) -> Result<(String, usize), String> {
-    let mut result = String::new();
-    let mut escaped = false;
+fn parse_address(s: &str, ext: bool) -> Result<(Address, usize), String> {
+    if s.starts_with('$') { return Ok((Address::Last, 1)); }
+    if let Some(rest) = s.strip_prefix('/') { let (p, n) = read_delimited(rest, '/')?; return Ok((Address::Regex(build_regex(&p, ext, false)?), n + 2)); }
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 { return Err("invalid address".into()); }
+    let v = s[..n].parse::<usize>().map_err(|_| "invalid line address")?;
+    if v == 0 { return Err("line address must be greater than zero".into()); }
+    Ok((Address::Line(v), n))
+}
 
-    for (index, c) in input.char_indices() {
-        if escaped {
-            result.push('\\');
-            result.push(c);
-            escaped = false;
-            continue;
-        }
-
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-
-        if c == delimiter {
-            return Ok((result, index + c.len_utf8()));
-        }
-
-        result.push(c);
+fn read_delimited(s: &str, d: char) -> Result<(String, usize), String> {
+    let mut out = String::new(); let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if esc { out.push('\\'); out.push(c); esc = false; }
+        else if c == '\\' { esc = true; }
+        else if c == d { return Ok((out, i + c.len_utf8())); }
+        else { out.push(c); }
     }
-
     Err("unterminated expression".into())
 }
 
-fn build_regex(pattern: &str, extended: bool) -> Result<Regex, String> {
-    let pattern = if extended {
-        pattern.to_string()
-    } else {
-        basic_to_extended(pattern)
-    };
-
-    RegexBuilder::new(&pattern)
-        .build()
-        .map_err(|e| format!("invalid regex: {e}"))
+fn basic_to_extended(p: &str) -> String {
+    let mut out = String::new(); let mut it = p.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' { if let Some(n) = it.next() { if matches!(n, '+' | '?' | '|' | '(' | ')' | '{' | '}') { out.push(n); } else { out.push('\\'); out.push(n); } } else { out.push('\\'); } }
+        else if matches!(c, '+' | '?' | '|' | '(' | ')' | '{' | '}') { out.push('\\'); out.push(c); }
+        else { out.push(c); }
+    }
+    out
 }
 
-// Converts a useful subset of BRE syntax into the syntax supported
-// by Rust's regex crate.
-fn basic_to_extended(pattern: &str) -> String {
-    let mut result = String::new();
-    let mut chars = pattern.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                if matches!(next, '+' | '?' | '|' | '(' | ')' | '{' | '}') {
-                    result.push(next);
-                } else {
-                    result.push('\\');
-                    result.push(next);
-                }
-            } else {
-                result.push('\\');
-            }
-        } else if matches!(c, '+' | '?' | '|' | '(' | ')' | '{' | '}') {
-            result.push('\\');
-            result.push(c);
-        } else {
-            result.push(c);
+fn build_regex(p: &str, ext: bool, insensitive: bool) -> Result<Regex, String> {
+    // Small fallback for the common literal form: \(literal\)\1 (or ERE equivalent).
+    // More complex backreferences are rejected explicitly rather than misinterpreted.
+    let expanded = expand_simple_backref(p, ext);
+    let source = expanded.as_deref().unwrap_or(p);
+    let bytes = source.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'\\' && (b'1'..=b'9').contains(&bytes[i + 1]) {
+            return Err("this sed backreference pattern is outside the small fallback's supported subset".into());
         }
     }
-
-    result
+    let converted = if ext { source.to_string() } else { basic_to_extended(source) };
+    RegexBuilder::new(&converted).case_insensitive(insensitive).build().map_err(|e| format!("invalid regex: {e}"))
 }
 
-// -----------------------------------------------------------------------------
-// COMMAND PARSER
-// -----------------------------------------------------------------------------
+fn expand_simple_backref(p: &str, ext: bool) -> Option<String> {
+    let (open, close, reference) = if ext { ("(", ")", "\\1") } else { ("\\(", "\\)", "\\1") };
+    let start = p.find(open)?;
+    let body_start = start + open.len();
+    let end_rel = p[body_start..].find(close)?;
+    let body_end = body_start + end_rel;
+    let body = &p[body_start..body_end];
+    if !p[body_end + close.len()..].starts_with(reference) { return None; }
+    // Only literal group contents are expanded; regex operators need a real backref engine.
+    if body.chars().any(|c| ".^$*+?{}[]()|\\".contains(c)) { return None; }
+    let literal = regex::escape(body);
+    let mut out = String::new();
+    out.push_str(&p[..start]); out.push_str(&literal); out.push_str(&literal);
+    out.push_str(&p[body_end + close.len() + reference.len()..]);
+    Some(out)
+}
 
-fn parse_command(
-    expression: &str,
-    extended: bool,
-) -> Result<Command, String> {
-    let expression = expression.trim();
-
-    if expression.is_empty() {
-        return Err("missing command".into());
-    }
-
-    match expression.chars().next().unwrap() {
-        'd' => Ok(Command::Delete),
-
-        'p' => Ok(Command::Print),
-
-        'q' => Ok(Command::Quit),
-
-        'a' => {
-            let text = expression[1..].trim_start();
-            Ok(Command::Append(parse_text(text)?))
-        }
-
-        'i' => {
-            let text = expression[1..].trim_start();
-            Ok(Command::Insert(parse_text(text)?))
-        }
-
-        'c' => {
-            let text = expression[1..].trim_start();
-            Ok(Command::Change(parse_text(text)?))
-        }
-
-        '=' => Ok(Command::Number),
-
-        's' => parse_substitution(expression, extended),
-
-        'y' => parse_translate(expression),
-
-        _ => Err(format!("unsupported expression: {expression}")),
+fn parse_command(s: &str, ext: bool) -> Result<Command, String> {
+    if s.is_empty() { return Err("missing command".into()); }
+    let c = s.chars().next().unwrap();
+    match c {
+        'd' if s == "d" => Ok(Command::Delete), 'p' if s == "p" => Ok(Command::Print), 'P' if s == "P" => Ok(Command::PrintFirst),
+        'q' => Ok(Command::Quit(parse_exit_code(&s[1..])?)), 'Q' => Ok(Command::Quit(parse_exit_code(&s[1..])?)),
+        '=' if s == "=" => Ok(Command::Number),
+        'a' | 'i' | 'c' => { let t = parse_text(&s[1..])?; Ok(match c { 'a' => Command::Append(t), 'i' => Command::Insert(t), _ => Command::Change(t) }) }
+        's' => parse_substitution(s, ext), 'y' => parse_translate(s),
+        _ => Err(format!("unsupported or malformed command: {s}")),
     }
 }
+fn parse_exit_code(s: &str) -> Result<Option<i32>, String> { let t = s.trim(); if t.is_empty() { Ok(None) } else { t.parse::<i32>().map(Some).map_err(|_| "invalid quit exit status".into()) } }
+fn parse_text(s: &str) -> Result<String, String> { let t = s.trim_start(); let t = t.strip_prefix('\\').unwrap_or(t); Ok(t.replace("\\n", "\n")) }
 
-fn parse_text(s: &str) -> Result<String, String> {
-    let s = s.trim_start();
-
-    let s = s.strip_prefix('\\').unwrap_or(s);
-    Ok(s.replace("\\n", "\n"))
+fn parse_substitution(s: &str, ext: bool) -> Result<Command, String> {
+    let mut it = s.chars(); it.next(); let d = it.next().ok_or("missing substitution delimiter")?; let rest = &s[2..];
+    let (pat, n1) = read_delimited(rest, d)?; let rest = &rest[n1..]; let (rep, n2) = read_delimited(rest, d)?; let flags = rest[n2..].trim();
+    let mut global = false; let mut nth = 1; let mut insensitive = false;
+    for f in flags.chars() { match f { 'g' => global = true, 'i' | 'I' => insensitive = true, 'p' => {}, '1'..='9' => nth = f.to_digit(10).unwrap() as usize, c if c.is_whitespace() => {}, _ => return Err(format!("unknown substitution flag '{f}'")) } }
+    let re = build_regex(&pat, ext, insensitive)?;
+    // Tiny replacement compatibility layer: unescaped & means whole match; \& means literal ampersand.
+    let replacement = translate_replacement(&rep);
+    Ok(Command::Substitute { re, replacement, global, nth })
+}
+fn translate_replacement(s: &str) -> String {
+    let mut out = String::new(); let mut it = s.chars().peekable();
+    while let Some(c) = it.next() { if c == '\\' { if let Some(n) = it.next() { if n == '&' { out.push('&'); } else if n.is_ascii_digit() { out.push('$'); out.push(n); } else { out.push('\\'); out.push(n); } } else { out.push('\\'); } } else if c == '&' { out.push_str("$0"); } else { out.push(c); } }
+    out
+}
+fn parse_translate(s: &str) -> Result<Command, String> {
+    let mut it = s.chars(); it.next(); let d = it.next().ok_or("missing translation delimiter")?; let rest = &s[2..];
+    let (a, n) = read_delimited(rest, d)?; let (b, _) = read_delimited(&rest[n..], d)?;
+    let from: Vec<char> = a.chars().collect(); let to: Vec<char> = b.chars().collect();
+    if from.len() != to.len() { return Err("translation strings must have equal length".into()); }
+    Ok(Command::Translate(from, to))
 }
 
-fn parse_substitution(
-    expression: &str,
-    extended: bool,
-) -> Result<Command, String> {
-    let mut chars = expression.chars();
-
-    chars.next();
-
-    let delimiter = chars.next()
-        .ok_or("missing substitution delimiter")?;
-
-    let rest = &expression[2..];
-
-    let (pattern, used1) = read_delimited(rest, delimiter)?;
-    let rest = &rest[used1..];
-
-    let (replacement, used2) = read_delimited(rest, delimiter)?;
-    let flags = &rest[used2..];
-
-    let regex = build_regex(&pattern, extended)?;
-
-    let mut global = false;
-    let mut nth = 1;
-
-    let mut ignore_case = false;
-
-    for flag in flags.chars() {
-        match flag {
-            'g' => global = true,
-            'i' | 'I' => ignore_case = true,
-            'p' => {}
-            '1'..='9' => {
-                nth = flag.to_digit(10).unwrap() as usize;
-            }
-            ' ' | '\t' => {}
-            _ => return Err(format!("unknown substitution flag '{flag}'")),
-        }
-    }
-
-    let regex = if ignore_case {
-        let pattern = if extended {
-            pattern.clone()
-        } else {
-            basic_to_extended(&pattern)
-        };
-
-        RegexBuilder::new(&pattern)
-            .case_insensitive(true)
-            .build()
-            .map_err(|e| format!("invalid regex: {e}"))?
-    } else {
-        regex
-    };
-
-    let replacement = replacement.replace("\\1", "$1")
-        .replace("\\2", "$2")
-        .replace("\\3", "$3")
-        .replace("\\4", "$4")
-        .replace("\\5", "$5")
-        .replace("\\6", "$6")
-        .replace("\\7", "$7")
-        .replace("\\8", "$8")
-        .replace("\\9", "$9")
-        .replace("\\&", "$0")
-        .replace("&", "$0");
-
-    Ok(Command::Substitute {
-        regex,
-        replacement,
-        global,
-        nth,
-    })
-}
-
-fn parse_translate(expression: &str) -> Result<Command, String> {
-    let mut chars = expression.chars();
-    chars.next();
-
-    let delimiter = chars.next()
-        .ok_or("missing translation delimiter")?;
-
-    let rest = &expression[2..];
-
-    let (from, used1) = read_delimited(rest, delimiter)?;
-    let rest = &rest[used1..];
-
-    let (to, _) = read_delimited(rest, delimiter)?;
-
-    let from: Vec<char> = from.chars().collect();
-    let to: Vec<char> = to.chars().collect();
-
-    if from.len() != to.len() {
-        return Err("translation strings must have equal length".into());
-    }
-
-    Ok(Command::Translate { from, to })
-}
-
-// -----------------------------------------------------------------------------
-// ADDRESS EVALUATION
-// -----------------------------------------------------------------------------
-
-fn address_matches(
-    address: &Address,
-    line: &str,
-    line_number: usize,
-    last_line: usize,
-) -> bool {
-    match address {
-        Address::Line(n) => *n == line_number,
-        Address::Regex(regex) => regex.is_match(line),
-        Address::Last => line_number == last_line,
-    }
-}
-
-fn selector_matches(
-    command: &mut ScriptCommand,
-    line: &str,
-    line_number: usize,
-    last_line: usize,
-) -> bool {
-    match &command.selector {
+fn addr(a: &Address, line: &str, n: usize, last: usize) -> bool { match a { Address::Line(x) => *x == n, Address::Last => n == last, Address::Regex(r) => r.is_match(line) } }
+fn selected(sel: &Selector, active: &mut bool, line: &str, n: usize, last: usize) -> bool {
+    match sel {
         Selector::All => true,
-
-        Selector::Single(address) => {
-            address_matches(address, line, line_number, last_line)
+        Selector::One(a) => addr(a, line, n, last),
+        Selector::Range(a, b) => {
+            if !*active { if !addr(a, line, n, last) { return false; } *active = true; if addr(b, line, n, last) { *active = false; } true }
+            else { let yes = true; if addr(b, line, n, last) { *active = false; } yes }
         }
-
-        Selector::Range(range) => {
-            if !command.range_active {
-                if !address_matches(
-                    &range.first,
-                    line,
-                    line_number,
-                    last_line,
-                ) {
-                    return false;
-                }
-
-                command.range_active = true;
-
-                if address_matches(
-                    &range.last,
-                    line,
-                    line_number,
-                    last_line,
-                ) {
-                    command.range_active = false;
-                }
-
-                return true;
-            }
-
-            let matched = true;
-
-            if address_matches(
-                &range.last,
-                line,
-                line_number,
-                last_line,
-            ) {
-                command.range_active = false;
-            }
-
-            matched
-        }
+        Selector::Neg(inner) => !selected(inner, active, line, n, last),
     }
 }
+fn append_text(out: &mut String, s: &str) { out.push_str(s); if !s.ends_with('\n') { out.push('\n'); } }
 
-// -----------------------------------------------------------------------------
-// EXECUTION
-// -----------------------------------------------------------------------------
-
-fn process(
-    lines: &[String],
-    commands: &[ScriptCommand],
-    quiet: bool,
-) -> String {
-    let mut commands = commands.to_vec();
-    let mut output = String::new();
-
-    let last_line = lines.len();
-
-    for (index, original) in lines.iter().enumerate() {
-        let line_number = index + 1;
-
-        let mut pattern = original.clone();
-        let mut deleted = false;
-        let mut printed = false;
-        let mut changed = false;
-        let mut quit = false;
-        let mut append = Vec::new();
-        let mut insert = Vec::new();
-
-        for script in &mut commands {
-            if !selector_matches(
-                script,
-                &pattern,
-                line_number,
-                last_line,
-            ) {
-                continue;
-            }
-
-            match &script.command {
-                Command::Substitute {
-                    regex,
-                    replacement,
-                    global,
-                    nth,
-                } => {
-                    if *global {
-                        pattern = regex
-                            .replace_all(&pattern, replacement.as_str())
-                            .into_owned();
-                    } else if *nth == 1 {
-                        pattern = regex
-                            .replace(&pattern, replacement.as_str())
-                            .into_owned();
-                    } else {
-                        pattern = replace_nth(
-                            regex,
-                            &pattern,
-                            replacement,
-                            *nth,
-                        );
-                    }
+fn process(lines: &[InputLine], script: &[ScriptCommand], quiet: bool) -> String {
+    let mut cmds = script.to_vec(); let mut out = String::new(); let last = lines.len();
+    for (idx, original) in lines.iter().enumerate() {
+        let n = idx + 1; let mut pattern = original.text.clone(); let mut deleted = false; let mut explicit_print = false; let mut changed = false; let mut quit = None; let mut inserts = Vec::new(); let mut appends = Vec::new();
+        for sc in &mut cmds {
+            if !selected(&sc.selector, &mut sc.active, &pattern, n, last) { continue; }
+            match &sc.command {
+                Command::Substitute { re, replacement, global, nth } => {
+                    if *global { pattern = re.replace_all(&pattern, replacement.as_str()).into_owned(); }
+                    else if *nth == 1 { pattern = re.replace(&pattern, replacement.as_str()).into_owned(); }
+                    else { pattern = replace_nth(re, &pattern, replacement, *nth); }
                 }
-
-                Command::Delete => {
-                    deleted = true;
-                    break;
-                }
-
-                Command::Print => {
-                    output.push_str(&pattern);
-                    output.push('\n');
-                    printed = true;
-                }
-
-                Command::Quit => {
-                    quit = true;
-                    break;
-                }
-
-                Command::Append(text) => {
-                    append.push(text.clone());
-                }
-
-                Command::Insert(text) => {
-                    insert.push(text.clone());
-                }
-
-                Command::Change(text) => {
-                    pattern = text.clone();
-                    changed = true;
-                    break;
-                }
-
-                Command::Number => {
-                    output.push_str(&line_number.to_string());
-                    output.push('\n');
-                }
-
-                Command::Translate { from, to } => {
-                    let mut translated = String::new();
-
-                    for c in pattern.chars() {
-                        if let Some(position) = from.iter().position(|x| *x == c) {
-                            translated.push(to[position]);
-                        } else {
-                            translated.push(c);
-                        }
-                    }
-
-                    pattern = translated;
-                }
+                Command::Delete => { deleted = true; break; }
+                Command::Print => { append_text(&mut out, &pattern); explicit_print = true; }
+                Command::PrintFirst => { append_text(&mut out, pattern.split('\n').next().unwrap_or("")); explicit_print = true; }
+                Command::Quit(code) => { quit = Some(*code); break; }
+                Command::Append(t) => appends.push(t.clone()), Command::Insert(t) => inserts.push(t.clone()),
+                Command::Change(t) => { if matches!(&sc.selector, Selector::Range(_, _)) { if !sc.change_done { append_text(&mut out, t); sc.change_done = true; } deleted = true; } else { pattern = t.clone(); changed = true; } }
+                Command::Number => { append_text(&mut out, &n.to_string()); }
+                Command::Translate(a, b) => { pattern = pattern.chars().map(|c| a.iter().position(|x| *x == c).map(|p| b[p]).unwrap_or(c)).collect(); }
             }
         }
-
-        for text in insert {
-            for part in text.split('\n') {
-                output.push_str(part);
-                output.push('\n');
-            }
-        }
-
-        if !deleted {
-            if !quiet && !printed {
-                output.push_str(&pattern);
-                output.push('\n');
-            } else if changed && !quiet {
-                output.push_str(&pattern);
-                output.push('\n');
-            }
-        }
-
-        for text in append {
-            for part in text.split('\n') {
-                output.push_str(part);
-                output.push('\n');
-            }
-        }
-
-        if quit {
-            break;
-        }
+        for t in inserts { append_text(&mut out, &t); }
+        if !deleted && !quiet { out.push_str(&pattern); if original.newline || idx + 1 < lines.len() || changed { out.push('\n'); } }
+        for t in appends { append_text(&mut out, &t); }
+        if let Some(code) = quit { if let Some(c) = code { if c != 0 { /* status is returned by process in a future extension */ } } break; }
+        let _ = explicit_print;
     }
-
-    output
+    out
+}
+fn replace_nth(re: &Regex, input: &str, replacement: &str, nth: usize) -> String {
+    let mut count = 0; let mut result = String::new(); let mut last = 0;
+    for m in re.find_iter(input) { count += 1; if count == nth { result.push_str(&input[last..m.start()]); result.push_str(&re.replace(&input[m.start()..m.end()], replacement).to_string()); last = m.end(); } }
+    result.push_str(&input[last..]); result
 }
 
-fn replace_nth(
-    regex: &Regex,
-    input: &str,
-    replacement: &str,
-    nth: usize,
-) -> String {
-    let mut result = String::new();
-    let mut last = 0;
-    let mut count = 0;
-
-    for mat in regex.find_iter(input) {
-        count += 1;
-
-        if count == nth {
-            result.push_str(&input[last..mat.start()]);
-
-            result.push_str(
-                &regex.replace(
-                    &input[mat.start()..mat.end()],
-                    replacement,
-                )
-            );
-
-            last = mat.end();
-        }
-    }
-
-    result.push_str(&input[last..]);
-    result
-}
-
-// -----------------------------------------------------------------------------
-// HELP
-// -----------------------------------------------------------------------------
-
-fn help() {
-    println!(
-        "sed {} - stream editor\n\
-         Usage: sed [OPTION]... SCRIPT [FILE...]\n\
-         \n\
-         Options:\n\
-           -n, --quiet       Suppress automatic printing\n\
-           -e SCRIPT         Add script expression\n\
-           -f FILE           Read script from file\n\
-           -E, -r            Use extended regular expressions\n\
-           -i, --in-place     Edit files in place (one file per invocation)\n\
-           -h, --help        Display help\n\
-           -V, --version     Display version\n\
-         \n\
-         Commands:\n\
-           s/REGEX/REPL/FLAGS  Substitute\n\
-           d                  Delete line\n\
-           p                  Print line\n\
-           q                  Quit\n\
-           a TEXT             Append text\n\
-           i TEXT             Insert text\n\
-           c TEXT             Replace line\n\
-           =                  Print line number\n\
-           y/ABC/XYZ/          Translate characters\n\
-         \n\
-         Addresses:\n\
-           5                  Line 5\n\
-           1,5                Lines 1 through 5\n\
-           /regex/            Matching lines\n\
-           /start/,/end/      Range between patterns\n\
-           $                  Last line\n\
-         \n\
-         Examples:\n\
-           sed 's/foo/bar/' file\n\
-           sed 's/foo/bar/g' file\n\
-           sed -n '1,5p' file\n\
-           sed -n '/root/p' file\n\
-           sed '/root/d' file\n\
-           sed '5d' file\n\
-           sed '1,5d' file\n\
-           sed 's/a/A/g; s/b/B/g' file\n\
-           sed -E 's/[0-9]+/NUM/g' file\n\
-           sed '1,$p' file\n\
-           sed -n '$p' file\n\
-           sed 'y/abc/ABC/' file\n\
-           sed -i 's/foo/bar/g' file",
-        VERSION
-    );
-}
-
+fn help() { println!("sed {VERSION} - stream editor\nUsage: sed [OPTION]... SCRIPT [FILE...]\n  -n, --quiet       suppress automatic printing\n  -e SCRIPT         add script\n  -f FILE           read script file\n  -E, -r            use extended regular expressions\n  -i[SUFFIX]        edit files in place, optionally making a backup\n  -h, --help        display help\n  -V, --version     display version\nCommands: s, d, p, P, q, Q, a, i, c, =, y\nAddresses: N, $, /REGEX/, ADDR,ADDR, ADDR!\n"); }

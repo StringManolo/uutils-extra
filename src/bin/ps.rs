@@ -25,6 +25,7 @@ struct Proc {
     rss: u64,
     minflt: u64,
     majflt: u64,
+    flags: u64,
     priority: i64,
     nice: i64,
     num_threads: u64,
@@ -50,7 +51,10 @@ struct Options {
     no_tty: bool,
     bsd: bool,
     full: bool,
+    extra_full: bool,
+    long_fmt: bool,
     unix_fmt: bool,
+    format_headers: HashMap<String, String>,
     forest: bool,
     threads: bool,
     no_headers: bool,
@@ -160,20 +164,23 @@ fn run() -> ExitCode {
             }
         }
 
-        if !opt.all
-            && opt.pid.is_none()
-            && opt.ppid.is_none()
-            && opt.pgrp.is_none()
-            && opt.sid.is_none()
-            && opt.uid.is_none()
-            && opt.euid.is_none()
-            && opt.gid.is_none()
-        {
-            if opt.no_tty {
-                if p.pid != my_pid && p.tty_nr == 0 {
+        let has_explicit_selector = opt.pid.is_some()
+            || opt.ppid.is_some() || opt.pgrp.is_some() || opt.sid.is_some()
+            || opt.uid.is_some() || opt.euid.is_some() || opt.gid.is_some()
+            || opt.tty.is_some() || opt.comm.is_some();
+
+        if !opt.all && !has_explicit_selector {
+            if opt.all_ttys && opt.no_tty {
+                // `ax`: all processes.
+            } else if opt.all_ttys {
+                if p.tty_nr == 0 || p.session == p.pid {
                     return false;
                 }
-            } else if !opt.all_ttys && p.tty_nr != my_tty && p.pid != my_pid {
+            } else if opt.no_tty {
+                if p.tty_nr != 0 && p.tty_nr != my_tty && p.pid != my_pid {
+                    return false;
+                }
+            } else if p.tty_nr != my_tty && p.pid != my_pid {
                 return false;
             }
         }
@@ -191,6 +198,15 @@ fn run() -> ExitCode {
                 "tty".into(), "stat".into(), "start".into(),
                 "time".into(), "args".into(),
             ]
+        } else if opt.long_fmt {
+            vec!["flags".into(), "state".into(), "uid".into(), "pid".into(),
+                "ppid".into(), "c".into(), "pri".into(), "ni".into(),
+                "addr".into(), "sz".into(), "wchan".into(), "tty".into(), "time".into(),
+                "args".into()]
+        } else if opt.extra_full {
+            vec!["uid".into(), "pid".into(), "ppid".into(), "c".into(),
+                "sz".into(), "rss".into(), "psr".into(), "stime".into(),
+                "tty".into(), "time".into(), "args".into()]
         } else if opt.unix_fmt || opt.full {
             vec![
                 "uid".into(), "pid".into(), "ppid".into(),
@@ -243,28 +259,39 @@ fn parse_args(args: &[String], opt: &mut Options) -> Result<(), String> {
 
             "-e" | "-A" | "--all" => opt.all = true,
 
+            "-eo" => {
+                opt.all = true;
+                opt.format = Some(parse_format(next_arg(args, &mut i, a)?, &mut opt.format_headers));
+            }
+
             "-a" => opt.all_ttys = true,
 
             "-x" => opt.no_tty = true,
 
-            "-f" => opt.full = true,
-
-            "-F" => {
-                opt.full = true;
+            "-ax" | "ax" => {
+                opt.all_ttys = true;
+                opt.no_tty = true;
             }
 
-            "-ef" | "-eF" => {
+            "-f" => opt.full = true,
+
+            "-F" => opt.extra_full = true,
+
+            "-l" => opt.long_fmt = true,
+
+            "-ef" => {
                 opt.all = true;
                 opt.full = true;
                 opt.unix_fmt = true;
             }
 
-            "aux" | "-aux" => {
-                opt.bsd = true;
+            "-eF" => {
                 opt.all = true;
+                opt.extra_full = true;
             }
 
-            "ax" => {
+            "aux" | "-aux" => {
+                opt.bsd = true;
                 opt.all = true;
             }
 
@@ -317,12 +344,12 @@ fn parse_args(args: &[String], opt: &mut Options) -> Result<(), String> {
             }
 
             "-o" | "--format" => {
-                opt.format = Some(parse_format(next_arg(args, &mut i, a)?));
+                opt.format = Some(parse_format(next_arg(args, &mut i, a)?, &mut opt.format_headers));
             }
 
             "-O" => {
                 let mut fields = vec!["pid".to_string()];
-                fields.extend(parse_format(next_arg(args, &mut i, a)?));
+                fields.extend(parse_format(next_arg(args, &mut i, a)?, &mut opt.format_headers));
                 opt.format = Some(fields);
             }
 
@@ -342,8 +369,13 @@ fn parse_args(args: &[String], opt: &mut Options) -> Result<(), String> {
                 opt.euid = Some(parse_user_list(&s[2..])?);
             }
 
+            s if s.starts_with("-eo") && s.len() > 3 => {
+                opt.all = true;
+                opt.format = Some(parse_format(&s[3..], &mut opt.format_headers));
+            }
+
             s if s.starts_with("-o") && s.len() > 2 => {
-                opt.format = Some(parse_format(&s[2..]));
+                opt.format = Some(parse_format(&s[2..], &mut opt.format_headers));
             }
 
             s if s.starts_with('-') => {
@@ -386,18 +418,21 @@ fn parse_string_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_format(s: &str) -> Vec<String> {
+fn parse_format(s: &str, headers: &mut HashMap<String, String>) -> Vec<String> {
     s.split(',')
-        .map(|x| {
-            let x = x.trim();
-
-            if let Some((name, _)) = x.split_once('=') {
-                name.trim().to_lowercase()
-            } else {
-                x.to_lowercase()
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() { return None; }
+            let (name, label) = match part.split_once('=') {
+                Some((name, label)) => (name.trim(), Some(label.trim())),
+                None => (part, None),
+            };
+            let key = name.to_lowercase();
+            if let Some(label) = label {
+                headers.insert(key.clone(), label.to_string());
             }
+            Some(key)
         })
-        .filter(|x| !x.is_empty())
         .collect()
 }
 
@@ -603,6 +638,7 @@ fn parse_stat(s: &str) -> Option<Proc> {
         tpgid: f[5].parse().ok()?,
         minflt: f[7].parse().ok()?,
         majflt: f[9].parse().ok()?,
+        flags: f[6].parse().unwrap_or(0),
         utime: f[11].parse().ok()?,
         stime: f[12].parse().ok()?,
         cutime: f[13].parse().ok()?,
@@ -716,6 +752,14 @@ fn gid_name(gid: u32) -> String {
 }
 
 // -----------------------------------------------------------------------------
+fn read_wchan(p: &Proc) -> Option<String> {
+    let path = format!("{}/task/{}/wchan", p.path, p.pid);
+    let value = fs::read_to_string(path).ok()?;
+    let value = value.trim();
+    if value.is_empty() || value == "0" || value == "0x0" { None }
+    else { Some(value.to_string()) }
+}
+
 // SYSTEM INFORMATION
 // -----------------------------------------------------------------------------
 
@@ -911,7 +955,7 @@ fn is_known_field(f: &str) -> bool {
         | "state" | "time" | "cputime" | "etime"
         | "etimes" | "start" | "stime" | "start_time"
         | "%cpu" | "pcpu" | "%mem" | "pmem"
-        | "vsz" | "vsize" | "rss" | "rsz"
+        | "vsz" | "vsize" | "sz" | "addr" | "rss" | "rsz"
         | "min_flt" | "maj_flt" | "minflt" | "majflt"
         | "pri" | "priority" | "ni" | "nice"
         | "nlwp" | "threads" | "psr" | "processor"
@@ -946,6 +990,8 @@ fn field_header(f: &str) -> String {
         "%cpu" | "pcpu" => "%CPU",
         "%mem" | "pmem" => "%MEM",
         "vsz" | "vsize" => "VSZ",
+        "sz" => "SZ",
+        "addr" => "ADDR",
         "rss" | "rsz" => "RSS",
         "min_flt" | "minflt" => "MINFLT",
         "maj_flt" | "majflt" => "MAJFLT",
@@ -991,7 +1037,8 @@ fn field_value(
         "fgid" => gid_name(p.fsgid),
 
         "tty" | "tt" => format_tty(p.tty_nr),
-        "stat" | "state" => proc_stat(p),
+        "stat" => proc_stat(p),
+        "state" => p.state.to_string(),
 
         "time" | "cputime" => {
             format_time(p.utime.saturating_add(p.stime), hz)
@@ -1018,6 +1065,8 @@ fn field_value(
         }
 
         "vsz" | "vsize" => (p.vsize / 1024).to_string(),
+        "sz" => (p.vsize / page_size.max(1)).to_string(),
+        "addr" => "-".into(),
 
         "rss" | "rsz" => {
             (p.rss.saturating_mul(page_size) / 1024).to_string()
@@ -1035,14 +1084,14 @@ fn field_value(
 
         "rtprio" => p.rt_priority.to_string(),
         "policy" => p.policy.to_string(),
-        "wchan" => p.wchan.to_string(),
+        "wchan" => read_wchan(p).unwrap_or_else(|| p.wchan.to_string()),
 
         "pgrp" | "pgid" => p.pgrp.to_string(),
         "sid" | "session" => p.session.to_string(),
 
         "c" => cpu_percent(p, uptime, hz).round().to_string(),
 
-        "flags" => "-".into(),
+        "flags" => format!("{:x}", p.flags),
 
         _ => "-".into(),
     }
@@ -1109,7 +1158,8 @@ fn compare_field(
             .unwrap_or(std::cmp::Ordering::Equal),
 
         "rss" | "rsz" => a.rss.cmp(&b.rss),
-        "vsz" | "vsize" => a.vsize.cmp(&b.vsize),
+        "vsz" | "vsize" | "sz" => a.vsize.cmp(&b.vsize),
+        "flags" => a.flags.cmp(&b.flags),
         "minflt" | "min_flt" => a.minflt.cmp(&b.minflt),
         "majflt" | "maj_flt" => a.majflt.cmp(&b.majflt),
         "priority" | "pri" => a.priority.cmp(&b.priority),
@@ -1123,6 +1173,9 @@ fn compare_field(
             (a.utime + a.stime).cmp(&(b.utime + b.stime))
         }
         "comm" => a.comm.to_lowercase().cmp(&b.comm.to_lowercase()),
+        "state" | "stat" => proc_stat(a).cmp(&proc_stat(b)),
+        "wchan" => read_wchan(a).cmp(&read_wchan(b)),
+        "tty" => a.tty_nr.cmp(&b.tty_nr),
         "args" | "cmd" => {
             process_cmd(a).cmp(&process_cmd(b))
         }
@@ -1146,24 +1199,36 @@ fn print_table(
     mem_total: u64,
     boot: i64,
 ) {
-    if !opt.no_headers {
-        println!(
-            "{}",
-            fmt.iter()
-                .map(|f| field_header(f))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+    let rows: Vec<Vec<String>> = procs.iter().map(|p| fmt.iter().map(|f|
+        field_value(p, f, page_size, hz, uptime, mem_total, boot)
+    ).collect()).collect();
+
+    let headers: Vec<String> = fmt.iter().map(|f|
+        opt.format_headers.get(f).cloned().unwrap_or_else(|| field_header(f))
+    ).collect();
+
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in &rows {
+        for (i, value) in row.iter().enumerate() {
+            if i < widths.len() { widths[i] = widths[i].max(value.chars().count()); }
+        }
     }
 
-    for p in procs {
-        println!(
-            "{}",
-            render_row(
-                p, fmt, page_size, hz, uptime, mem_total, boot
-            )
-        );
+    if !opt.no_headers {
+        println!("{}", render_aligned(&headers, fmt, &widths));
     }
+    for row in &rows {
+        println!("{}", render_aligned(row, fmt, &widths));
+    }
+}
+
+fn render_aligned(values: &[String], fmt: &[String], widths: &[usize]) -> String {
+    values.iter().enumerate().map(|(i, value)| {
+        let width = widths.get(i).copied().unwrap_or(value.chars().count());
+        let left = matches!(fmt.get(i).map(String::as_str),
+            Some("comm" | "cmd" | "args" | "user" | "euser" | "group" | "egroup" | "wchan"));
+        if left { format!("{value:<width$}") } else { format!("{value:>width$}") }
+    }).collect::<Vec<_>>().join(" ")
 }
 
 fn render_row(
@@ -1199,7 +1264,7 @@ fn print_forest(
         println!(
             "{}",
             fmt.iter()
-                .map(|f| field_header(f))
+                .map(|f| opt.format_headers.get(f).cloned().unwrap_or_else(|| field_header(f)))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -1298,8 +1363,9 @@ fn print_help() {
     println!();
     println!("Selection:");
     println!("  -e, -A, --all       Select all processes");
-    println!("  -a                  Select processes with a TTY");
+    println!("  -a                  Select processes with any TTY (except session leaders)");
     println!("  -x                  Include processes without a TTY");
+    println!("  ax                  Select all processes");
     println!("  -p, --pid LIST      Select by PID");
     println!("  -P, --ppid LIST     Select by parent PID");
     println!("  -g, --pgrp LIST     Select by process group");
@@ -1313,6 +1379,8 @@ fn print_help() {
     println!("Output:");
     println!("  -f                  Full format");
     println!("  -F                  Extra full format");
+    println!("  -l                  Long format");
+    println!("  -eo FORMAT          All processes with custom output");
     println!("  -ef                 UNIX full format, all processes");
     println!("  -eF                 Extra full format, all processes");
     println!("  aux                 BSD format, all processes");
