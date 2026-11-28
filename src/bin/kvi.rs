@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::fmt::Write as FmtWrite;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNDO_LIMIT: usize = 100;

@@ -388,7 +388,8 @@ fn detect_document(data: &[u8]) -> Option<FileInfo> {
     }
 
     if data.starts_with(b"#!") {
-        let line = String::from_utf8_lossy(data)
+        let shebang = String::from_utf8_lossy(data);
+        let line = shebang
             .lines()
             .next()
             .unwrap_or("#!");

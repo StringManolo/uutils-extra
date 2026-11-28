@@ -67,7 +67,7 @@ struct Options {
     sort: Vec<(String, bool)>,
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     run()
 }
 

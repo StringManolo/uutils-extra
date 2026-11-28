@@ -63,7 +63,7 @@ struct Options {
     files: Vec<String>,
 }
 
-fn main() {
+pub fn main() {
     std::process::exit(run());
 }
 

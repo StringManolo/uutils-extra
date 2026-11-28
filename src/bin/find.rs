@@ -439,7 +439,7 @@ struct EvalCtx {
 
 fn print_help() {
     println!(
-        "find {}\n\
+        "find {{}}\n\
          Search for files in a directory hierarchy.\n\
          \n\
          Usage: find [PATH...] [EXPRESSION]\n\
@@ -819,7 +819,12 @@ fn format_mode(metadata: &fs::Metadata) -> String {
         let fixup = |s: &mut String, pos: usize, bit: u32, special: char| {
             if mode & bit != 0 {
                 let cur = s.as_bytes()[pos] as char;
-                s.replace_range(pos..pos + 1, if cur == 'x' { &special.to_string() } else { &special.to_uppercase().to_string() });
+                let replacement = if cur == 'x' {
+                    special.to_string()
+                } else {
+                    special.to_uppercase().to_string()
+                };
+                s.replace_range(pos..pos + 1, &replacement);
             }
         };
         fixup(&mut s, 3, 0o4000, 's');
