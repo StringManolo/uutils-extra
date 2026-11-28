@@ -15,14 +15,17 @@ mod dmesg    { include!("dmesg.rs"); }
 mod ps       { include!("ps.rs"); }
 mod pgrep    { include!("pgrep.rs"); }
 mod pkill    { include!("pkill.rs"); }
+mod who      { include!("who.rs"); }
+mod free     { include!("free.rs"); }
+mod kvi      { include!("kvi.rs"); }
 
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 const KNOWN: &[&str] = &[
-    "clear", "command", "file", "find", "getconf", "grep",
-    "sed", "wait", "which", "ldd", "dmesg", "ps", "pgrep", "pkill",
+    "clear", "command", "file", "find", "getconf", "grep", "sed", "wait", "which", 
+    "ldd", "dmesg", "ps", "pgrep", "pkill", "who", "free", "kvi"
 ];
 
 const MULTICALL_NAMES: &[&str] = &["uutils-extra", "uutils-extra-multicall"];
@@ -106,6 +109,9 @@ fn dispatch(name: &str) -> ! {
         "ps"      => { ps::main(); }
         "pgrep"   => { pgrep::main(); }
         "pkill"   => { pkill::main(); }
+        "who"     => { who::main(); }
+        "free"    => { free::main(); }
+        "kvi"     => { kvi::main(); }
         _ => unreachable!(),
     }
     // Reached only if the command returned without calling exit().

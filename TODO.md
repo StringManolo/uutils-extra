@@ -1,6 +1,8 @@
 # TODO
 
 ### Missing
-- none (atm)
+- who
+- free
 
-
+### Extra-Extra
+- vi 
