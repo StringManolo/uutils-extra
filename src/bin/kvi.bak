@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::fmt::Write as FmtWrite;
 
@@ -208,6 +209,10 @@ mod synhl {
                 ("entity.name.type", Hl::Type), ("entity.name.class", Hl::Type), ("entity.name.struct", Hl::Type),
                 ("entity.name.enum", Hl::Type), ("entity.name.trait", Hl::Type), ("support.type", Hl::Type), ("support.class", Hl::Type),
                 ("constant", Hl::Const), ("variable.language", Hl::Const),
+                // Markdown / reStructuredText (the syntax loads fine; these scopes were simply not mapped)
+                ("markup.heading", Hl::Keyword), ("markup.bold", Hl::Type), ("markup.italic", Hl::Type),
+                ("markup.quote", Hl::Comment), ("markup.raw", Hl::Str), ("markup.underline.link", Hl::Ident),
+                ("punctuation.definition.list_item", Hl::Keyword),
             ];
             Tbl {
                 comment: Scope::new("comment").unwrap(),
@@ -231,7 +236,7 @@ mod synhl {
             res
         })
     }
-    fn detect(path: Option<&Path>, first: &str) -> Option<ParseState> {
+    fn detect(path: Option<&Path>, first: &str) -> Option<(ParseState, String)> {
         SS.with(|ss| {
             let mut syn = None;
             if let Some(p) = path {
@@ -247,7 +252,7 @@ mod synhl {
                 }
             }
             if syn.is_none() { syn = ss.find_syntax_by_first_line(first); }
-            syn.map(|s| ParseState::new(s))
+            syn.map(|s| (ParseState::new(s), s.name.clone()))
         })
     }
     fn hash_line(l: &[char]) -> u64 {
@@ -278,15 +283,20 @@ mod synhl {
     struct Row { hash: u64, after: (ParseState, ScopeStack), cls: Vec<Hl> }
     // Per-line cache: row i stores the parser state AFTER line i. A line whose text changed invalidates
     // everything below it; unchanged prefixes are never re-parsed. Only lines up to the visible bottom are parsed.
-    pub struct SynCache { resolved: bool, start: Option<(ParseState, ScopeStack)>, rows: Vec<Row> }
+    pub struct SynCache { resolved: bool, start: Option<(ParseState, ScopeStack)>, name: Option<String>, rows: Vec<Row> }
     impl SynCache {
-        pub fn new() -> Self { SynCache { resolved: false, start: None, rows: Vec::new() } }
+        pub fn new() -> Self { SynCache { resolved: false, start: None, name: None, rows: Vec::new() } }
+        pub fn reset(&mut self) { self.resolved = false; self.start = None; self.name = None; self.rows.clear(); }
+        pub fn syntax_name(&self) -> Option<&str> { self.name.as_deref() }
         pub fn line(&self, i: usize) -> Option<&[Hl]> { self.rows.get(i).map(|r| r.cls.as_slice()) }
         pub fn update(&mut self, path: Option<&Path>, lines: &[Vec<char>], upto: usize) {
             if !self.resolved {
                 self.resolved = true;
                 let first: String = lines.first().map(|l| l.iter().collect()).unwrap_or_default();
-                self.start = detect(path, &first).map(|ps| (ps, ScopeStack::new()));
+                match detect(path, &first) {
+                    Some((ps, name)) => { self.start = Some((ps, ScopeStack::new())); self.name = Some(name); }
+                    None => { self.start = None; self.name = None; }
+                }
             }
             let Some(start) = self.start.as_ref() else { return };
             if lines.is_empty() { return; }
@@ -311,6 +321,8 @@ mod synhl {
     pub struct SynCache;
     impl SynCache {
         pub fn new() -> Self { SynCache }
+        pub fn reset(&mut self) {}
+        pub fn syntax_name(&self) -> Option<&str> { None }
         pub fn line(&self, _i: usize) -> Option<&[Hl]> { None }
         pub fn update(&mut self, _p: Option<&Path>, _l: &[Vec<char>], _u: usize) {}
     }
@@ -333,18 +345,83 @@ fn read_stable(path:&Path)->io::Result<(Vec<u8>,Fingerprint)> {
     Ok((bytes,fp))
 }
 fn fingerprint(path:&Path)->io::Result<Fingerprint> { read_stable(path).map(|(_,fp)|fp) }
-fn split_content(bytes:&[u8])->io::Result<(Vec<Vec<char>>,Eol,bool)> {
-    if bytes.contains(&0) { return Err(io::Error::new(io::ErrorKind::InvalidData,"binary file (NUL byte detected)")); }
-    let text=std::str::from_utf8(bytes).map_err(|e|io::Error::new(io::ErrorKind::InvalidData,format!("file is not valid UTF-8: {e}")))?;
-    let crlf_count=text.matches("\r\n").count();
-    let lf_count=text.matches('\n').count().saturating_sub(crlf_count);
-    if crlf_count>0 && lf_count>0 { return Err(io::Error::new(io::ErrorKind::InvalidData,"mixed LF and CRLF line endings; refusing to normalize and potentially alter the file")); }
-    let eol=if crlf_count>0 { Eol::Crlf } else { Eol::Lf };
+// ---- Byte-exact support for binary / non-UTF-8 files ------------------------------
+// Bytes that are not valid UTF-8 are carried inside the buffer as private-use characters
+// U+F0000..U+F00FF (one per byte) and turned back into the original bytes when saving.
+// A file that already contains such characters is refused instead of risking silent changes.
+const RAW_BASE:u32=0xF0000;
+const MAX_OPEN_BYTES:u64=128*1024*1024;
+static FORCE_BINARY:AtomicBool=AtomicBool::new(false);
+fn raw_char(b:u8)->char{char::from_u32(RAW_BASE+b as u32).unwrap_or('\u{fffd}')}
+fn raw_byte(c:char)->Option<u8>{let u=c as u32;if (RAW_BASE..RAW_BASE+256).contains(&u){Some((u-RAW_BASE) as u8)}else{None}}
+fn decode_raw(bytes:&[u8])->(String,usize){
+    let mut out=String::with_capacity(bytes.len());
+    let mut invalid=0usize;
+    let mut rest=bytes;
+    loop{
+        match std::str::from_utf8(rest){
+            Ok(s)=>{out.push_str(s);break;}
+            Err(e)=>{
+                let (good,bad)=rest.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap_or(""));
+                let n=e.error_len().unwrap_or(bad.len()).max(1).min(bad.len());
+                for &b in &bad[..n]{out.push(raw_char(b));invalid+=1;}
+                rest=&bad[n..];
+            }
+        }
+    }
+    (out,invalid)
+}
+fn unraw(s:&str)->Vec<u8>{
+    let mut v=Vec::with_capacity(s.len());
+    for c in s.chars(){
+        if let Some(b)=raw_byte(c){v.push(b);}else{let mut buf=[0u8;4];v.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());}
+    }
+    v
+}
+fn to_file_bytes(content:&str,raw:bool)->Vec<u8>{if raw{unraw(content)}else{content.as_bytes().to_vec()}}
+fn lines_from_text(text:&str,eol:Eol)->(Vec<Vec<char>>,bool){
     let final_nl=text.ends_with('\n');
-    let mut lines:Vec<Vec<char>>=text.split('\n').map(|s|if eol==Eol::Crlf {s.strip_suffix('\r').unwrap_or(s).chars().collect()} else {s.chars().collect()}).collect();
-    if final_nl && lines.len()>1 { lines.pop(); }
+    let mut lines:Vec<Vec<char>>=text.split('\n').map(|s|if eol==Eol::Crlf{s.strip_suffix('\r').unwrap_or(s).chars().collect()}else{s.chars().collect()}).collect();
+    if final_nl&&lines.len()>1{lines.pop();}
     if lines.is_empty(){lines.push(Vec::new());}
-    Ok((lines,eol,final_nl))
+    (lines,final_nl)
+}
+struct Decoded{lines:Vec<Vec<char>>,eol:Eol,final_nl:bool,raw:bool}
+// Plain text (valid UTF-8, no NUL, consistent LF or CRLF) is handled as before. EVERYTHING else
+// (NUL bytes, invalid UTF-8, mixed line endings, or `-b`) is opened byte-exact instead of being refused.
+fn split_content(bytes:&[u8],binary:bool)->io::Result<Decoded> {
+    if !binary&&!bytes.contains(&0){
+        if let Ok(text)=std::str::from_utf8(bytes){
+            let crlf=text.matches("\r\n").count();
+            let lf=text.matches('\n').count().saturating_sub(crlf);
+            if !(crlf>0&&lf>0){
+                let eol=if crlf>0{Eol::Crlf}else{Eol::Lf};
+                let (lines,final_nl)=lines_from_text(text,eol);
+                return Ok(Decoded{lines,eol,final_nl,raw:false});
+            }
+        }
+    }
+    let (text,invalid)=decode_raw(bytes);
+    let collisions=text.chars().filter(|c|raw_byte(*c).is_some()).count();
+    if collisions!=invalid{return Err(io::Error::new(io::ErrorKind::InvalidData,"file contains private-use characters U+F0000..U+F00FF that collide with the binary-safe encoding; refusing to open it to avoid altering bytes"));}
+    let (lines,final_nl)=lines_from_text(&text,Eol::Lf);
+    Ok(Decoded{lines,eol:Eol::Lf,final_nl,raw:true})
+}
+// Control and raw bytes are shown the way Vim shows them: ^@ ^M ^[ ... and <ff> for invalid bytes.
+fn special_width(c:char)->Option<usize>{
+    let u=c as u32;
+    if raw_byte(c).is_some()||(0x80..=0x9f).contains(&u){Some(4)}
+    else if (u<0x20&&c!='\t')||u==0x7f{Some(2)}
+    else{None}
+}
+fn display_repr(c:char)->Option<String>{
+    if let Some(b)=raw_byte(c){return Some(format!("<{b:02x}>"));}
+    let u=c as u32;
+    if (0x80..=0x9f).contains(&u){return Some(format!("<{u:02x}>"));}
+    if u==0x7f{return Some("^?".to_string());}
+    if u<0x20&&c!='\t'{return Some(format!("^{}",((u as u8)+64) as char));}
+    None
 }
 fn serialize(lines:&[Vec<char>],eol:Eol,final_nl:bool)->String {
     let mut s=String::new(); for (i,l) in lines.iter().enumerate(){ for c in l{s.push(*c);} if i+1<lines.len() || final_nl{s.push_str(eol.bytes());} } s
@@ -451,21 +528,151 @@ fn path_entry_exists(path:&Path)->bool{fs::symlink_metadata(path).is_ok()}
 fn timestamp_secs(path:&Path)->String{fs::metadata(path).and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs().to_string()).unwrap_or_else(||"unknown".into())}
 
 fn append_suffix(path:&Path,suffix:&str)->PathBuf { let mut value=path.as_os_str().to_os_string(); value.push(suffix); PathBuf::from(value) }
+// ---- Settings helpers (tab width is global because display_col & co. are free functions) ----
+static TABSTOP: AtomicUsize = AtomicUsize::new(2);
+fn tabstop() -> usize { TABSTOP.load(Ordering::Relaxed).clamp(1, 16) }
+fn set_tabstop(n: usize) { TABSTOP.store(n.clamp(1, 16), Ordering::Relaxed); }
+fn canonical(k: &str) -> &str { match k { "ts" => "tabstop", "et" => "expandtab", "nu" => "number", o => o } }
+fn parse_bool(v: &str) -> Option<bool> { match v.to_ascii_lowercase().as_str() { "on" | "true" | "yes" | "1" => Some(true), "off" | "false" | "no" | "0" => Some(false), _ => None } }
+fn onoff(b: bool) -> String { if b { "on".into() } else { "off".into() } }
+// Makefiles and Go sources require real tab characters, whatever the user's expandtab setting is.
+fn needs_hard_tabs(p: Option<&Path>) -> bool {
+    let Some(p) = p else { return false };
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(name, "Makefile" | "makefile" | "GNUmakefile") || matches!(ext, "mk" | "go")
+}
+// Config lives next to the file_backups directory: ~/.kvi/config (or $KVI_HOME/config).
+fn config_path() -> Option<PathBuf> { kvi_root().and_then(|r| r.parent().map(|p| p.join("config"))) }
+
+// ---- AI completion: plain HTTP to an OpenAI-compatible /v1/chat/completions endpoint ----
+// No TLS and no extra crates: point it at a local server (llama-server, a local gateway, ...).
+// The request runs in a thread so the editor never freezes; Ctrl-N asks, Ctrl-Y accepts, Ctrl-E dismisses.
+fn line_sig(l: &[char]) -> u64 { let mut h = 0xcbf29ce484222325u64; for c in l { h ^= *c as u64; h = h.wrapping_mul(0x100000001b3); } h ^ (l.len() as u64) }
+fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => { let _ = write!(o, "\\u{:04x}", c as u32); }
+            c => o.push(c),
+        }
+    }
+    o
+}
+fn json_string_at(s: &str, start: usize) -> Option<String> {
+    if s.as_bytes().get(start) != Some(&b'"') { return None; }
+    let mut out = String::new();
+    let mut it = s[start + 1..].chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'), 't' => out.push('\t'), 'r' => out.push('\r'),
+                'b' => out.push('\u{8}'), 'f' => out.push('\u{c}'), '/' => out.push('/'),
+                '\\' => out.push('\\'), '"' => out.push('"'),
+                'u' => {
+                    let mut h = String::new();
+                    for _ in 0..4 { h.push(it.next()?); }
+                    let mut cp = u32::from_str_radix(&h, 16).ok()?;
+                    if (0xD800..0xDC00).contains(&cp) {
+                        let save = it.clone();
+                        if it.next() == Some('\\') && it.next() == Some('u') {
+                            let mut l = String::new();
+                            for _ in 0..4 { l.push(it.next()?); }
+                            let lo = u32::from_str_radix(&l, 16).ok()?;
+                            if (0xDC00..0xE000).contains(&lo) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); }
+                        } else { it = save; }
+                    }
+                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+fn extract_content(body: &str) -> Option<String> {
+    let (from, key) = match body.find("\"message\"") { Some(m) => (m, "\"content\""), None => (0, "\"text\"") };
+    let at = from + body[from..].find(key)? + key.len();
+    let off = body[at..].find(|c: char| !(c == ':' || c.is_whitespace()))?;
+    json_string_at(body, at + off)
+}
+fn dechunk(mut b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let Some(p) = b.windows(2).position(|w| w == b"\r\n") else { break };
+        let size_line = String::from_utf8_lossy(&b[..p]).to_string();
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        b = &b[p + 2..];
+        if size == 0 { break; }
+        if b.len() < size { out.extend_from_slice(b); break; }
+        out.extend_from_slice(&b[..size]);
+        b = &b[size..];
+        if b.starts_with(b"\r\n") { b = &b[2..]; }
+    }
+    out
+}
+fn http_post_json(url: &str, body: &str, key: Option<&str>) -> Result<String, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let rest = url.strip_prefix("http://").ok_or("only http:// URLs are supported (KVI has no TLS); use a local server")?;
+    let (hostport, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    let addr_str = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") };
+    let addr = addr_str.to_socket_addrs().map_err(|e| format!("cannot resolve {hostport}: {e}"))?.next().ok_or("no address found")?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("connect {hostport}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut req = format!("POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    if let Some(k) = key { req.push_str(&format!("Authorization: Bearer {k}\r\n")); }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| format!("send: {e}"))?;
+    s.write_all(body.as_bytes()).map_err(|e| format!("send: {e}"))?;
+    let mut raw = Vec::new();
+    (&mut s).take(4_000_000).read_to_end(&mut raw).map_err(|e| format!("receive: {e}"))?;
+    let p = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed HTTP response")?;
+    let head = String::from_utf8_lossy(&raw[..p]).to_string();
+    let payload = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(&raw[p + 4..]) } else { raw[p + 4..].to_vec() };
+    let body = String::from_utf8_lossy(&payload).to_string();
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200") { return Err(format!("{status}: {}", body.chars().take(200).collect::<String>())); }
+    Ok(body)
+}
+fn ai_build_body(model: &str, tokens: usize, name: &str, prefix: &str, suffix: &str) -> String {
+    let sys = "You are an inline code completion engine inside a text editor. The user message holds a file with the marker <|cursor|>. Reply with ONLY the text to insert at the marker, continuing naturally from the text before it and connecting to the text after it. No explanations, no markdown fences, no repetition of existing text.";
+    let user = format!("File: {name}\n\n{prefix}<|cursor|>{suffix}");
+    let model_part = if model.is_empty() { String::new() } else { format!("\"model\":\"{}\",", json_escape(model)) };
+    format!("{{{model_part}\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}],\"max_tokens\":{tokens},\"temperature\":0.2,\"stream\":false}}", json_escape(sys), json_escape(&user))
+}
+fn ai_clean(s: &str) -> String {
+    let mut t = s.trim_end().to_string();
+    if t.starts_with("```") {
+        if let Some(nl) = t.find('\n') { t = t[nl + 1..].to_string(); }
+        if let Some(p) = t.rfind("```") { t.truncate(p); }
+        t = t.trim_end().to_string();
+    }
+    t.trim_start_matches('\n').to_string()
+}
 fn char_width(c:char)->usize {
+    if let Some(w)=special_width(c){return w;}
     let u=c as u32;
     if (0x0300..=0x036f).contains(&u) || (0x1ab0..=0x1aff).contains(&u) || (0x1dc0..=0x1dff).contains(&u) || (0xfe00..=0xfe0f).contains(&u) { return 0; }
     if (0x1100..=0x115f).contains(&u) || (0x2329..=0x232a).contains(&u) || (0x2e80..=0xa4cf).contains(&u) || (0xac00..=0xd7a3).contains(&u) || (0xf900..=0xfaff).contains(&u) || (0xfe10..=0xfe19).contains(&u) || (0xfe30..=0xfe6f).contains(&u) || (0xff00..=0xff60).contains(&u) || (0xffe0..=0xffe6).contains(&u) || (0x1f300..=0x1faff).contains(&u) { 2 } else { 1 }
 }
-fn display_col(line:&[char],end:usize)->usize { let mut col=0; for &c in line.iter().take(end) { if c=='\t' { col+=4-(col%4); } else { col+=char_width(c); } } col }
-fn screen_char_at(line:&[char],start:usize,screen_x:usize)->usize { let mut col=0; for (i,&c) in line.iter().enumerate().skip(start) { let w=if c=='\t' {4-((display_col(line,i))%4)} else {char_width(c)}; if col+w/2>=screen_x { return i; } col+=w; } line.len() }
+fn display_col(line:&[char],end:usize)->usize { let mut col=0; for &c in line.iter().take(end) { if c=='\t' { col+=tabstop()-(col%tabstop()); } else { col+=char_width(c); } } col }
+fn screen_char_at(line:&[char],start:usize,screen_x:usize)->usize { let mut col=0; for (i,&c) in line.iter().enumerate().skip(start) { let w=if c=='\t' {tabstop()-((display_col(line,i))%tabstop())} else {char_width(c)}; if col+w/2>=screen_x { return i; } col+=w; } line.len() }
 fn truncate_middle(s:&str,width:usize)->String { if s.chars().count()<=width { return s.to_string(); } if width<=3 { return ".".repeat(width); } let left=(width-3+1)/2; let right=width-3-left; let a:String=s.chars().take(left).collect(); let b:String=s.chars().rev().take(right).collect::<String>().chars().rev().collect(); format!("{a}...{b}") }
 fn command_arg<'a>(s:&'a str,cmd:&str)->Option<String>{let rest=s.strip_prefix(cmd)?;if rest.is_empty()||!rest.chars().next().map(|c|c.is_whitespace()).unwrap_or(false){return None;}let rest=rest.trim();let quoted=(rest.starts_with("\"")&&rest.ends_with("\""))||(rest.starts_with("'")&&rest.ends_with("'"));if rest.len()>=2&&quoted{Some(rest[1..rest.len()-1].to_string())}else if rest.is_empty(){None}else{Some(rest.to_string())}}
 
-struct Recovery { original:Option<Fingerprint>, cursor_x:usize,cursor_y:usize,eol:Eol,final_nl:bool,lines:Vec<Vec<char>> }
+struct Recovery { original:Option<Fingerprint>, cursor_x:usize,cursor_y:usize,eol:Eol,final_nl:bool,lines:Vec<Vec<char>>,raw:bool }
 fn encode_recovery(r:&Recovery)->Vec<u8> {
     let content=serialize(&r.lines,r.eol,r.final_nl); let mut v=RECOVERY_MAGIC.to_vec();
     let (len,modified,hash)=r.original.map(|f|(f.len,f.modified,f.hash)).unwrap_or((u64::MAX,0,0));
-    let metadata=format!("{len}\n{modified}\n{hash}\n{}\n{}\n{}\n{}\n",r.cursor_y,r.cursor_x,if r.eol==Eol::Crlf{"crlf"}else{"lf"},if r.final_nl{1}else{0});
+    let metadata=format!("{len}\n{modified}\n{hash}\n{}\n{}\n{}\n{}\n",r.cursor_y,r.cursor_x,if r.raw{"raw"}else if r.eol==Eol::Crlf{"crlf"}else{"lf"},if r.final_nl{1}else{0});
     let mut checked=metadata.as_bytes().to_vec();checked.extend_from_slice(content.as_bytes());let checksum=hash_bytes(&checked);
     v.extend_from_slice(metadata.as_bytes());v.extend_from_slice(format!("{checksum}\n").as_bytes());v.extend_from_slice(content.as_bytes());v
 }
@@ -476,29 +683,29 @@ fn decode_recovery(bytes:&[u8])->io::Result<Recovery> {
     let len_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"truncated recovery metadata"))?;let modified_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"truncated recovery metadata"))?;let hash_bytes_field=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"truncated recovery metadata"))?;let y_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"truncated recovery metadata"))?;let x_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"truncated recovery metadata"))?;
     let eol_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"missing recovery line ending"))?;let final_bytes=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"missing final-newline metadata"))?;let checksum=parse(it.next())?;let content=it.next().ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"missing recovery content"))?;
     let len=parse(Some(len_bytes))?;let modified=parse(Some(modified_bytes))? as u128;let hash=parse(Some(hash_bytes_field))?;let y=usize::try_from(parse(Some(y_bytes))?).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"recovery cursor row exceeds this platform's limits"))?;let x=usize::try_from(parse(Some(x_bytes))?).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"recovery cursor column exceeds this platform's limits"))?;let final_value=parse(Some(final_bytes))?;if final_value>1{return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid final-newline metadata"));}let final_nl=final_value==1;
-    let eol=if eol_bytes==b"crlf"{Eol::Crlf}else if eol_bytes==b"lf"{Eol::Lf}else{return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid recovery line ending"));};
+    let raw=eol_bytes==b"raw";let eol=if eol_bytes==b"crlf"{Eol::Crlf}else if eol_bytes==b"lf"||raw{Eol::Lf}else{return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid recovery line ending"));};
     let mut checked=Vec::new();for field in [len_bytes,modified_bytes,hash_bytes_field,y_bytes,x_bytes,eol_bytes,final_bytes]{checked.extend_from_slice(field);checked.push(b'\n');}checked.extend_from_slice(content);
     if hash_bytes(&checked)!=checksum{return Err(io::Error::new(io::ErrorKind::InvalidData,"recovery checksum mismatch"));}
-    let (lines,_,_)=split_content(content)?;
-    Ok(Recovery{original:if len==u64::MAX{None}else{Some(Fingerprint{len,modified,hash})},cursor_x:x,cursor_y:y,eol,final_nl,lines})
+    let text=std::str::from_utf8(content).map_err(|_|io::Error::new(io::ErrorKind::InvalidData,"recovery content is not valid UTF-8"))?;let (lines,_)=lines_from_text(text,eol);
+    Ok(Recovery{original:if len==u64::MAX{None}else{Some(Fingerprint{len,modified,hash})},cursor_x:x,cursor_y:y,eol,final_nl,lines,raw})
 }
 
 struct Buffer {
     path:Option<PathBuf>, lines:Vec<Vec<char>>, x:usize,y:usize,row_off:usize,col_off:usize,
     dirty:bool,eol:Eol,final_nl:bool,readonly:bool,base:Option<Fingerprint>,
     undo:Vec<Snapshot>,redo:Vec<Snapshot>,yank:Vec<Vec<char>>,yank_linewise:bool,recovery:Option<PathBuf>,marks:std::collections::HashMap<char,(usize,usize)>,
-    lock:Option<PathBuf>,recovery_blocked:bool,recovery_base:Option<Fingerprint>,changes:u64,last_change:SystemTime,last_insert_snapshot:bool,want:usize,last_vx:usize,has_want:bool,syn:synhl::SynCache,
+    lock:Option<PathBuf>,recovery_blocked:bool,recovery_base:Option<Fingerprint>,changes:u64,last_change:SystemTime,last_insert_snapshot:bool,want:usize,last_vx:usize,has_want:bool,syn:synhl::SynCache,raw:bool,
 }
 impl Buffer {
-    fn empty(path:Option<PathBuf>)->Self { Self{path,lines:vec![vec![]],x:0,y:0,row_off:0,col_off:0,dirty:false,eol:Eol::Lf,final_nl:false,readonly:false,base:None,undo:vec![],redo:vec![],yank:vec![],yank_linewise:true,recovery:None,marks:std::collections::HashMap::new(),lock:None,recovery_blocked:false,recovery_base:None,changes:0,last_change:SystemTime::now(),last_insert_snapshot:false,want:0,last_vx:0,has_want:false,syn:synhl::SynCache::new()} }
+    fn empty(path:Option<PathBuf>)->Self { Self{path,lines:vec![vec![]],x:0,y:0,row_off:0,col_off:0,dirty:false,eol:Eol::Lf,final_nl:false,readonly:false,base:None,undo:vec![],redo:vec![],yank:vec![],yank_linewise:true,recovery:None,marks:std::collections::HashMap::new(),lock:None,recovery_blocked:false,recovery_base:None,changes:0,last_change:SystemTime::now(),last_insert_snapshot:false,want:0,last_vx:0,has_want:false,syn:synhl::SynCache::new(),raw:false} }
     fn open(path:PathBuf)->io::Result<Self> {
         let path=normalize_path(&path);let mut b=Self::empty(Some(path.clone()));
-        if path.exists(){let (bytes,fp)=read_stable(&path)?;let (lines,eol,nl)=split_content(&bytes)?;b.lines=lines;b.eol=eol;b.final_nl=nl;b.base=Some(fp);b.readonly=fs::metadata(&path).map(|m|m.permissions().readonly()).unwrap_or(false);}
+        if path.exists(){if let Ok(m)=fs::metadata(&path){if m.len()>MAX_OPEN_BYTES{return Err(io::Error::new(io::ErrorKind::InvalidData,format!("file is {} MB; KVI edits in memory and refuses files over {} MB",m.len()/1048576,MAX_OPEN_BYTES/1048576)));}}let (bytes,fp)=read_stable(&path)?;let d=split_content(&bytes,FORCE_BINARY.load(Ordering::Relaxed))?;b.lines=d.lines;b.eol=d.eol;b.final_nl=d.final_nl;b.raw=d.raw;b.base=Some(fp);b.readonly=fs::metadata(&path).map(|m|m.permissions().readonly()).unwrap_or(false);}
         {let central=recovery_path(&path);let legacy=legacy_recovery_path(&path);b.recovery=Some(if !path_entry_exists(&central)&&path_entry_exists(&legacy){legacy}else{central});}
         Ok(b)
     }
     fn snapshot(&self)->Snapshot{Snapshot{lines:self.lines.clone(),final_newline:self.final_nl,x:self.x,y:self.y}}
-    fn push_undo(&mut self){self.undo.push(self.snapshot());if self.undo.len()>UNDO_LIMIT{self.undo.remove(0);}self.redo.clear();}
+    fn push_undo(&mut self){self.undo.push(self.snapshot());let limit=if self.lines.iter().map(|l|l.len()).sum::<usize>()>1_000_000{10}else{UNDO_LIMIT};while self.undo.len()>limit{self.undo.remove(0);}self.redo.clear();}
     fn changed(&mut self){self.dirty=true;self.changes=self.changes.saturating_add(1);self.last_change=SystemTime::now();}
     fn len(&self)->usize{self.lines.get(self.y).map(Vec::len).unwrap_or(0)}
     fn clamp(&mut self){if self.lines.is_empty(){self.lines.push(vec![]);}self.y=self.y.min(self.lines.len()-1);self.x=self.x.min(self.len());}
@@ -511,7 +718,7 @@ impl Buffer {
         let Some(stamp)=self.recovery_base else{return};
         if fs::symlink_metadata(&p).map(|m|m.file_type().is_file()).unwrap_or(false)&&fingerprint(&p).ok()==Some(stamp){let _=fs::remove_file(&p);}
     }
-    fn recovery_data(&self)->Option<Vec<u8>>{let p=self.path.as_ref()?;let _=p;Some(encode_recovery(&Recovery{original:self.base,cursor_x:self.x,cursor_y:self.y,eol:self.eol,final_nl:self.final_nl,lines:self.lines.clone()}))}
+    fn recovery_data(&self)->Option<Vec<u8>>{let p=self.path.as_ref()?;let _=p;Some(encode_recovery(&Recovery{original:self.base,cursor_x:self.x,cursor_y:self.y,eol:self.eol,final_nl:self.final_nl,lines:self.lines.clone(),raw:self.raw}))}
     fn autosave(&mut self)->io::Result<()> {
         if !self.dirty||self.recovery_blocked{return Ok(());} let Some(path)=&self.recovery else{return Ok(());};
         let exists=path_entry_exists(path);
@@ -529,7 +736,7 @@ struct Editor {
     buffers:Vec<Buffer>,current:usize,mode:Mode,status:String,command:String,search:String,
     number:bool,overwrite:bool,pending:Option<char>,visual_anchor:Option<(usize,usize)>,
     history:Vec<String>,history_index:usize,last_change:Vec<Key>,recording:Vec<Key>,replaying:bool,running:bool,
-    force_quit:bool,show_search:bool,confirm:Option<String>,prev:Vec<String>,prev_size:(usize,usize),prev_cursor:(usize,usize),syntax:bool,
+    force_quit:bool,show_search:bool,confirm:Option<String>,prev:Vec<String>,prev_size:(usize,usize),prev_cursor:(usize,usize),syntax:bool,expandtab:bool,ai_url:String,ai_model:String,ai_tokens:usize,ai_rx:Option<std::sync::mpsc::Receiver<Result<String,String>>>,ai_ctx:Option<(usize,usize,usize,u64)>,ai_suggestion:Option<String>,
 }
 fn acquire_lock(path:&Path)->Option<PathBuf>{
     let lock=append_suffix(&recovery_path(path),".lock");
@@ -551,7 +758,7 @@ fn acquire_lock(path:&Path)->Option<PathBuf>{
 impl Editor {
     fn new(paths:Vec<PathBuf>,start_line:usize)->Self {
         let mut buffers=Vec::new();let mut load_error=None;if paths.is_empty(){buffers.push(Buffer::empty(None));}else{for p in paths{match Buffer::open(p.clone()){Ok(b)=>buffers.push(b),Err(err)=>{load_error=Some(format!("Cannot open {}: {err}; buffer left read-only",p.display()));let mut b=Buffer::empty(Some(normalize_path(&p)));b.readonly=true;buffers.push(b);}}}}
-        let mut e=Self{buffers,current:0,mode:Mode::Normal,status:String::new(),command:String::new(),search:String::new(),number:false,overwrite:false,pending:None,visual_anchor:None,history:Vec::new(),history_index:0,last_change:Vec::new(),recording:Vec::new(),replaying:false,running:true,force_quit:false,show_search:true,confirm:None,prev:Vec::new(),prev_size:(0,0),prev_cursor:(0,0),syntax:false};
+        let mut e=Self{buffers,current:0,mode:Mode::Normal,status:String::new(),command:String::new(),search:String::new(),number:false,overwrite:false,pending:None,visual_anchor:None,history:Vec::new(),history_index:0,last_change:Vec::new(),recording:Vec::new(),replaying:false,running:true,force_quit:false,show_search:true,confirm:None,prev:Vec::new(),prev_size:(0,0),prev_cursor:(0,0),syntax:false,expandtab:true,ai_url:String::new(),ai_model:String::new(),ai_tokens:128,ai_rx:None,ai_ctx:None,ai_suggestion:None};
         let max_line=e.buf().lines.len().saturating_sub(1);e.buf_mut().y=start_line.saturating_sub(1).min(max_line);e.buf_mut().clamp();e.status=load_error.unwrap_or_else(||"KVI ready — :help for help".into());e
     }
     fn buf(&self)->&Buffer{&self.buffers[self.current]}
@@ -592,7 +799,7 @@ impl Editor {
     fn save_file(&mut self,name:Option<&str>,force:bool)->bool{
         let target=match name{Some(s)if !s.is_empty()=>PathBuf::from(s),_=>match self.buf().path.clone(){Some(p)=>p,None=>{self.msg("No filename: use :w FILE");return false;}}};
         let target=if target.exists()||fs::symlink_metadata(&target).map(|m|m.file_type().is_symlink()).unwrap_or(false){match fs::canonicalize(&target){Ok(p)=>p,Err(e)=>{self.msg(format!("Cannot resolve target path: {e}"));return false;}}}else{let parent=target.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));match (fs::canonicalize(parent),target.file_name()){(Ok(p),Some(n))=>p.join(n),_=>target.clone()}};
-        let (readonly,buffer_path,base,content,old_recovery,old_lock,recovery_blocked,old_recovery_stamp)={let b=self.buf();(b.readonly,b.path.clone().map(|p|fs::canonicalize(&p).unwrap_or(p)),b.base,serialize(&b.lines,b.eol,b.final_nl),b.recovery.clone(),b.lock.clone(),b.recovery_blocked,b.recovery.as_ref().and_then(|p|fingerprint(p).ok()))};
+        let (readonly,buffer_path,base,content,old_recovery,old_lock,recovery_blocked,old_recovery_stamp)={let b=self.buf();(b.readonly,b.path.clone().map(|p|fs::canonicalize(&p).unwrap_or(p)),b.base,to_file_bytes(&serialize(&b.lines,b.eol,b.final_nl),b.raw),b.recovery.clone(),b.lock.clone(),b.recovery_blocked,b.recovery.as_ref().and_then(|p|fingerprint(p).ok()))};
         if readonly&&!force{self.msg("Read-only file; use :w! to force");return false;}
         let target_exists=target.exists();let now=if target_exists{match fingerprint(&target){Ok(fp)=>Some(fp),Err(e)=>{self.msg(format!("Cannot safely fingerprint target: {e}"));return false;}}}else{None};
         let same_target=buffer_path.as_ref().is_some_and(|p|p==&target);
@@ -612,7 +819,7 @@ impl Editor {
         if same_target&&old_lock.is_none()&&new_lock.is_none()&&!force{self.msg("Cannot verify exclusive editing lock; use :w! only after checking other KVI instances");return false;}
         if target.exists(){let backup=backup_path(&target);if path_entry_exists(&backup){if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("All backup names appear occupied; refusing to overwrite any existing backup ({})",backup.display()));return false;}let (old,backup_fp)=match read_stable(&target){Ok(v)=>v,Err(e)=>{if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("Cannot read original consistently for backup: {e}"));return false;}};if Some(backup_fp)!=now{if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg("Target changed while backup was prepared; original and backup preserved");return false;}let old_permissions=match fs::metadata(&target){Ok(m)=>m.permissions(),Err(e)=>{if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("Cannot read original permissions for backup: {e}"));return false;}};if let Err(e)=atomic_write_with_permissions(&backup,&old,old_permissions){if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("Cannot create backup {} without replacing an existing file: {e}",backup.display()));return false;}}
         if same_target&&!force&&fingerprint(&target).ok()!=base{if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg("File changed during save preparation; original preserved, retry after inspection");return false;}
-        let expected=if target_exists{now}else{None};let expect_missing=!target_exists;if let Err(e)=atomic_write_checked(&target,content.as_bytes(),expected,expect_missing){if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("Write failed; buffer retained: {e}"));return false;}
+        let expected=if target_exists{now}else{None};let expect_missing=!target_exists;if let Err(e)=atomic_write_checked(&target,&content,expected,expect_missing){if let Some(l)=&new_lock{if old_lock.as_ref()!=Some(l){let _=fs::remove_file(l);}}self.msg(format!("Write failed; buffer retained: {e}"));return false;}
         let fp=fingerprint(&target).ok();prune_backups(&target);
         {let b=self.buf_mut();b.path=Some(target.clone());b.recovery=Some(new_recovery.clone());b.lock=new_lock.clone();b.base=fp;b.dirty=false;b.readonly=false;b.recovery_blocked=false;b.recovery_base=None;b.changes=0;b.last_insert_snapshot=false;}
         let mut recovery_warning=false;
@@ -660,7 +867,7 @@ impl Editor {
     fn apply_recovery(&mut self,r:Recovery,stamp:Fingerprint,base:Option<Fingerprint>){
         let b=self.buf_mut();
         b.push_undo(); // `u` brings back the text as it was before the recovery was applied
-        b.lines=r.lines;b.x=r.cursor_x;b.y=r.cursor_y;b.base=base;b.eol=r.eol;b.final_nl=r.final_nl;
+        b.lines=r.lines;b.x=r.cursor_x;b.y=r.cursor_y;b.base=base;b.eol=r.eol;b.final_nl=r.final_nl;b.raw=r.raw;
         b.dirty=true;b.recovery_blocked=false;b.recovery_base=Some(stamp);b.last_insert_snapshot=false;
         b.clamp();b.x=b.x.min(b.len().saturating_sub(1));
     }
@@ -724,6 +931,206 @@ impl Editor {
             self.msg("Recovery left untouched. It will not be overwritten by autosave; use :recover or :recover-as FILE.");
         }
     }
+    fn insert_tab(&mut self){
+        if self.expandtab&&!needs_hard_tabs(self.buf().path.as_deref()){
+            let ts=tabstop();
+            let col=display_col(&self.buf().lines[self.buf().y],self.buf().x);
+            let n=ts-(col%ts); // spaces up to the next tab stop
+            self.save_undo_edit();
+            let b=self.buf_mut();
+            for _ in 0..n{b.lines[b.y].insert(b.x,' ');b.x+=1;}
+            b.changed();
+        }else{
+            self.insert_char('\t');
+        }
+    }
+    fn read_hex(&mut self,digits:usize)->Option<u32>{
+        let mut v=0u32;
+        for _ in 0..digits{
+            match read_key(){Ok(Key::Char(c))=>match c.to_digit(16){Some(d)=>v=v*16+d,None=>return None},_=>return None}
+        }
+        Some(v)
+    }
+    // Ctrl-V: insert the next key literally (Tab, ^M, ^@ ...), or xHH for a byte, uHHHH for a code point.
+    fn insert_literal(&mut self){
+        self.msg("^V  (key, xHH byte, uHHHH)");
+        self.render();
+        let k=read_key().unwrap_or(Key::Escape);
+        let raw=self.buf().raw;
+        let ch=match k{
+            Key::Ctrl(c)=>Some(((c as u8)&0x1f) as char),
+            Key::Char('\t')=>Some('\t'),
+            Key::Enter=>Some('\r'),
+            Key::Escape=>Some('\x1b'),
+            Key::Backspace=>Some('\x7f'),
+            Key::Char('x')|Key::Char('X')=>self.read_hex(2).map(|v|{let b=v as u8;if b>=0x80&&raw{raw_char(b)}else{b as char}}),
+            Key::Char('u')|Key::Char('U')=>self.read_hex(4).and_then(char::from_u32),
+            Key::Char(c)=>Some(c),
+            _=>None,
+        };
+        self.msg("");
+        if let Some(c)=ch{self.insert_char(c);}
+    }
+    fn set_syntax(&mut self,on:bool){
+        self.syntax=on&&cfg!(feature="syntax");
+        for b in &mut self.buffers{b.syn.reset();}
+    }
+    fn settings_line(&self)->String{
+        format!("tabstop={} {} {} syntax={}",tabstop(),if self.expandtab{"expandtab"}else{"noexpandtab"},if self.number{"number"}else{"nonumber"},if self.syntax{"on"}else{"off"})
+    }
+    // :set  |  :set tabstop=N  expandtab  noexpandtab  number  nonumber  syntax  nosyntax   (session only; :saveconfig persists)
+    fn set_cmd(&mut self,args:&[&str]){
+        if args.is_empty(){let s=self.settings_line();self.msg(s);return;}
+        let mut notes:Vec<String>=Vec::new();
+        for a in args{
+            let a=*a;
+            let (key,val)=match a.split_once('='){Some((k,v))=>(k,Some(v)),None=>(a,None)};
+            match (canonical(key),val){
+                ("tabstop",Some(v))=>match v.parse::<usize>(){
+                    Ok(n) if (1..=16).contains(&n)=>set_tabstop(n),
+                    _=>notes.push(format!("tabstop must be 1-16, got {v}")),
+                },
+                ("expandtab",None)=>self.expandtab=true,
+                ("noexpandtab"|"noet",None)=>self.expandtab=false,
+                ("number",None)=>self.number=true,
+                ("nonumber"|"nonu",None)=>self.number=false,
+                ("syntax",None)=>{
+                    if cfg!(feature="syntax"){self.set_syntax(true);}else{notes.push("this build has no syntax support".to_string());}
+                },
+                ("nosyntax",None)=>self.set_syntax(false),
+                _=>notes.push(format!("unknown option: {a}")),
+            }
+        }
+        let s=if notes.is_empty(){self.settings_line()}else{notes.join("; ")};
+        self.msg(s);
+    }
+    // Reads ~/.kvi/config at startup. Returns a warning to show, never fails the editor.
+    fn load_config(&mut self)->Option<String>{
+        let p=config_path()?;
+        let text=match fs::read_to_string(&p){
+            Ok(t)=>t,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return None,
+            Err(e)=>return Some(format!("config {}: {e}",p.display())),
+        };
+        let mut warn:Vec<String>=Vec::new();
+        for (n,raw) in text.lines().enumerate(){
+            let line=raw.trim();
+            if line.is_empty()||line.starts_with('#'){continue;}
+            let (k,v)=match line.split_once('='){
+                Some((k,v))=>(k.trim(),v.trim()),
+                None=>match line.split_once(char::is_whitespace){Some((k,v))=>(k.trim(),v.trim()),None=>(line,"")},
+            };
+            match canonical(k){
+                "tabstop"=>match v.parse::<usize>(){Ok(x) if (1..=16).contains(&x)=>set_tabstop(x),_=>warn.push(format!("line {}: tabstop must be 1-16",n+1))},
+                "expandtab"=>match parse_bool(v){Some(b)=>self.expandtab=b,None=>warn.push(format!("line {}: expandtab needs on/off",n+1))},
+                "number"=>match parse_bool(v){Some(b)=>self.number=b,None=>warn.push(format!("line {}: number needs on/off",n+1))},
+                "syntax"=>match parse_bool(v){Some(b)=>self.syntax=b&&cfg!(feature="syntax"),None=>warn.push(format!("line {}: syntax needs on/off",n+1))},
+                "ai_url"=>self.ai_url=v.to_string(),
+                "ai_model"=>self.ai_model=v.to_string(),
+                "ai_tokens"=>match v.parse::<usize>(){Ok(x) if (1..=4096).contains(&x)=>self.ai_tokens=x,_=>warn.push(format!("line {}: ai_tokens must be 1-4096",n+1))},
+                _=>warn.push(format!("line {}: unknown option {k}",n+1)),
+            }
+        }
+        if warn.is_empty(){None}else{Some(format!("config: {}",warn.join("; ")))}
+    }
+    // Rewrites only the lines of the four :set options; your comments and every other line (ai_*) are kept.
+    fn save_config(&self)->Result<PathBuf,String>{
+        let p=config_path().ok_or("HOME is not set; cannot locate the config file")?;
+        if let Some(d)=p.parent(){private_dir(d).ok_or("cannot create the config directory")?;}
+        let existing=match fs::read_to_string(&p){
+            Ok(s)=>s,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>String::new(),
+            Err(e)=>return Err(format!("cannot read the existing config (left untouched): {e}")),
+        };
+        let wanted=[("tabstop",tabstop().to_string()),("expandtab",onoff(self.expandtab)),("number",onoff(self.number)),("syntax",onoff(self.syntax))];
+        let mut done=[false;4];
+        let mut out=String::new();
+        if existing.is_empty(){out.push_str("# KVI configuration (written by :saveconfig)\n# tabstop=1..16  expandtab=on|off  number=on|off  syntax=on|off\n# ai_url=http://127.0.0.1:8080/v1/chat/completions  ai_model=NAME  ai_tokens=128\n");}
+        for line in existing.lines(){
+            let t=line.trim_start();
+            let mut handled=false;
+            if !t.starts_with('#'){
+                let key=t.split(|c:char|c=='='||c.is_whitespace()).next().unwrap_or("");
+                for (k,(name,val)) in wanted.iter().enumerate(){
+                    if canonical(key)==*name{
+                        if !done[k]{out.push_str(&format!("{name}={val}\n"));done[k]=true;}
+                        handled=true;
+                        break;
+                    }
+                }
+            }
+            if !handled{out.push_str(line);out.push('\n');}
+        }
+        for (k,(name,val)) in wanted.iter().enumerate(){if !done[k]{out.push_str(&format!("{name}={val}\n"));}}
+        atomic_write_mode(&p,out.as_bytes(),true,None,false,None,None).map_err(|e|e.to_string())?;
+        Ok(p)
+    }
+    // ---- AI completion (Ctrl-N in Insert mode) ----
+    fn ai_request(&mut self){
+        if self.ai_rx.is_some(){self.msg("AI: a request is already running");return;}
+        if self.ai_url.is_empty(){self.msg("AI is not configured: add ai_url=http://127.0.0.1:PORT/v1/chat/completions (and ai_model=NAME) to ~/.kvi/config");return;}
+        let (prefix,suffix,name,ctx)={
+            let b=self.buf();
+            let keep=|l:&Vec<char>|->String{l.iter().filter(|c|raw_byte(**c).is_none()).collect()};
+            let start=b.y.saturating_sub(150);
+            let end=(b.y+50).min(b.lines.len().saturating_sub(1));
+            let mut prefix=String::new();
+            for l in &b.lines[start..b.y]{prefix.push_str(&keep(l));prefix.push('\n');}
+            let line=&b.lines[b.y];
+            let x=b.x.min(line.len());
+            prefix.push_str(&line[..x].iter().filter(|c|raw_byte(**c).is_none()).collect::<String>());
+            let mut suffix:String=line[x..].iter().filter(|c|raw_byte(**c).is_none()).collect();
+            suffix.push('\n');
+            for l in &b.lines[b.y+1..end+1]{suffix.push_str(&keep(l));suffix.push('\n');}
+            let skip=prefix.chars().count().saturating_sub(6000);
+            let prefix:String=prefix.chars().skip(skip).collect();
+            let suffix:String=suffix.chars().take(2000).collect();
+            let name=b.path.as_ref().and_then(|p|p.file_name()).map(|n|n.to_string_lossy().to_string()).unwrap_or_else(||"untitled".to_string());
+            (prefix,suffix,name,(self.current,b.y,x,line_sig(line)))
+        };
+        let url=self.ai_url.clone();
+        let body=ai_build_body(&self.ai_model,self.ai_tokens,&name,&prefix,&suffix);
+        let key=env::var("KVI_AI_KEY").ok().filter(|k|!k.is_empty());
+        let (tx,rx)=std::sync::mpsc::channel();
+        std::thread::spawn(move||{
+            let r=http_post_json(&url,&body,key.as_deref()).and_then(|resp|extract_content(&resp).ok_or_else(||format!("unexpected response: {}",resp.chars().take(160).collect::<String>())));
+            let _=tx.send(r.map(|t|ai_clean(&t)));
+        });
+        self.ai_rx=Some(rx);
+        self.ai_ctx=Some(ctx);
+        self.msg("AI: thinking... (keep typing to cancel)");
+    }
+    // Called from the main loop; returns true when the screen needs a redraw.
+    fn poll_ai(&mut self)->bool{
+        let Some(rx)=&self.ai_rx else{return false};
+        let r=match rx.try_recv(){
+            Ok(r)=>r,
+            Err(std::sync::mpsc::TryRecvError::Empty)=>return false,
+            Err(_)=>Err("AI worker stopped unexpectedly".to_string()),
+        };
+        self.ai_rx=None;
+        let ctx=self.ai_ctx.take();
+        match r{
+            Err(e)=>self.msg(format!("AI error: {e}")),
+            Ok(t) if t.trim().is_empty()=>self.msg("AI: empty suggestion"),
+            Ok(t)=>{
+                let same=ctx.is_some_and(|(bi,y,x,h)|{let b=self.buf();bi==self.current&&y<b.lines.len()&&b.y==y&&b.x.min(b.lines[y].len())==x&&line_sig(&b.lines[y])==h});
+                if !same{self.msg("AI: suggestion discarded (cursor or line changed meanwhile)");}
+                else{
+                    let first=t.lines().next().unwrap_or("").trim().to_string();
+                    let n=t.lines().count();
+                    let more=if n>1{format!(" (+{} lines)",n-1)}else{String::new()};
+                    self.msg(format!("AI: {first}{more}  [Ctrl-Y accept, Ctrl-E dismiss]"));
+                    self.ai_suggestion=Some(t);
+                }
+            }
+        }
+        true
+    }
+    fn ai_accept(&mut self){
+        if let Some(t)=self.ai_suggestion.take(){self.paste_text(&t);self.msg("AI: inserted (u undoes it)");}
+    }
+    fn ai_dismiss(&mut self){self.ai_suggestion=None;self.msg("");}
     // Bracketed paste: literal text, ONE undo step, never interpreted as commands.
     fn paste_text(&mut self,text:&str){
         if text.is_empty()||matches!(self.mode,Mode::Visual|Mode::VisualLine|Mode::Command){return;}
@@ -752,7 +1159,7 @@ impl Editor {
         b.clamp();
         b.changed();
     }
-    fn recover_as(&mut self,name:&str){let Some(rp)=self.buf().recovery.clone()else{self.msg("No recovery file for this buffer");return;};if !fs::symlink_metadata(&rp).map(|m|m.file_type().is_file()).unwrap_or(false){self.msg("Recovery path is not a regular file; export refused");return;}let (bytes,recovery_stamp)=match read_stable(&rp){Ok(v)=>v,Err(e)=>{self.msg(format!("Cannot read recovery consistently: {e}"));return;}};let r=match decode_recovery(&bytes){Ok(v)=>v,Err(e)=>{self.msg(format!("Invalid recovery: {e}"));return;}};let s=serialize(&r.lines,r.eol,r.final_nl);if !fs::symlink_metadata(&rp).map(|m|m.file_type().is_file()).unwrap_or(false)||fingerprint(&rp).ok()!=Some(recovery_stamp){self.msg("Recovery changed during export; no file written");return;}let p=normalize_path(Path::new(name));if path_entry_exists(&p){self.msg("Recovery destination exists or is a symlink; choose a new filename");return;}match atomic_write_private_new(&p,s.as_bytes()){Ok(())=>self.msg(format!("Recovery exported to {}; original and .kvi preserved",p.display())),Err(e)=>self.msg(format!("Export failed: {e}"))}}
+    fn recover_as(&mut self,name:&str){let Some(rp)=self.buf().recovery.clone()else{self.msg("No recovery file for this buffer");return;};if !fs::symlink_metadata(&rp).map(|m|m.file_type().is_file()).unwrap_or(false){self.msg("Recovery path is not a regular file; export refused");return;}let (bytes,recovery_stamp)=match read_stable(&rp){Ok(v)=>v,Err(e)=>{self.msg(format!("Cannot read recovery consistently: {e}"));return;}};let r=match decode_recovery(&bytes){Ok(v)=>v,Err(e)=>{self.msg(format!("Invalid recovery: {e}"));return;}};let s=serialize(&r.lines,r.eol,r.final_nl);if !fs::symlink_metadata(&rp).map(|m|m.file_type().is_file()).unwrap_or(false)||fingerprint(&rp).ok()!=Some(recovery_stamp){self.msg("Recovery changed during export; no file written");return;}let p=normalize_path(Path::new(name));if path_entry_exists(&p){self.msg("Recovery destination exists or is a symlink; choose a new filename");return;}match atomic_write_private_new(&p,&to_file_bytes(&s,r.raw)){Ok(())=>self.msg(format!("Recovery exported to {}; original and .kvi preserved",p.display())),Err(e)=>self.msg(format!("Export failed: {e}"))}}
     fn prompt(&mut self,prefix:&str)->String{let s=self.prompt_inner(prefix);self.prev.clear();s}
     fn prompt_inner(&mut self,prefix:&str)->String{self.command.clear();self.history_index=self.history.len();self.mode=Mode::Command;loop{self.render_prompt(prefix);match read_key(){Ok(Key::Escape)=>{self.mode=Mode::Normal;self.command.clear();return String::new()},Ok(Key::Enter)=>{let s=self.command.clone();if !s.is_empty(){let entry=format!("{prefix}{s}");if self.history.last()!=Some(&entry){self.history.push(entry);}if self.history.len()>100{self.history.remove(0);}}self.history_index=self.history.len();self.mode=Mode::Normal;self.command.clear();return s},Ok(Key::Backspace)=>{self.command.pop();},Ok(Key::Paste)=>{for c in take_paste().chars(){if c=='\n'{self.command.push(' ');}else if !c.is_control(){self.command.push(c);}}},Ok(Key::Up)=>{let mut i=self.history_index;while i>0{i-=1;if let Some(v)=self.history.get(i).and_then(|s|s.strip_prefix(prefix)){self.command=v.to_string();self.history_index=i;break;}}},Ok(Key::Down)=>{let mut i=self.history_index+1;while i<self.history.len(){if let Some(v)=self.history[i].strip_prefix(prefix){self.command=v.to_string();self.history_index=i;break;}i+=1;}if i>=self.history.len(){self.command.clear();self.history_index=self.history.len();}},Ok(Key::Char(c))if !c.is_control()=>self.command.push(c),_=>{}}}}
     fn command(&mut self,raw:&str){let s=raw.trim();if s.is_empty(){return;}if let Ok(n)=s.parse::<usize>(){self.move_to(n.saturating_sub(1),0);return;}if s=="$"{let y=self.buf().lines.len()-1;let x=self.buf().lines[y].len().saturating_sub(1);self.move_to(y,x);return;}
@@ -764,13 +1171,18 @@ impl Editor {
             "bn"|"bnext"=>{let i=(self.current+1)%self.buffers.len();self.switch_buffer(i)},"bp"|"bprev"=>{let i=(self.current+self.buffers.len()-1)%self.buffers.len();self.switch_buffer(i)},
             "buffer"=>if let Some(n)=it.next().and_then(|v|v.parse::<usize>().ok()){if n>0&&n<=self.buffers.len(){self.switch_buffer(n-1)}else{self.msg("Invalid buffer number")}},
             "ls"|"buffers"=>{let s=self.buffers.iter().enumerate().map(|(i,b)|format!("{}{} {}{}",if i==self.current{"%"}else{" "},i+1,if b.dirty{"+"}else{" "},b.path.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"[No Name]".into()))).collect::<Vec<_>>().join(" | ");self.msg(s);},
-            "set"=>match it.next().unwrap_or(""){ "number"|"nu"=>{self.number=true;self.msg("Line numbers enabled")},"nonumber"|"nonu"=>{self.number=false;self.msg("Line numbers disabled")},_=>self.msg("Supported: :set number, :set nonumber")},
+            "set"=>{let args:Vec<&str>=it.collect();self.set_cmd(&args);},
             "noh"|"nohlsearch"=>{self.show_search=false;self.msg("Search highlighting cleared");},
             "help"|"h"=>self.msg("hjkl/arrows w/b 0/^/$ gg/G | dd/dw/d0/d$/dgg/dG cw/cc/ciw/c$ v/V | / ? n N * # | :w :q :e :bn :bp :ls :recover :syntax | full help: kvi --help"),
             "recover"=>self.recover_cmd(),"recover-discard"=>{let rp=self.buf().recovery.clone();if let Some(rp)=rp{let lock=append_suffix(&rp,".lock");if self.buf().lock.is_none()&&lock.exists(){self.msg("Cannot discard recovery while another KVI instance may be active");}else if path_entry_exists(&rp){let stamp=match fingerprint(&rp){Ok(v)=>v,Err(e)=>{self.msg(format!("Cannot verify recovery before deletion: {e}; preserved"));return;}};let answer=self.prompt(&format!("Permanently delete recovery {}? [y/N] ",rp.display()));if answer.eq_ignore_ascii_case("y"){if !fs::symlink_metadata(&rp).map(|m|m.file_type().is_file()).unwrap_or(false)||fingerprint(&rp).ok()!=Some(stamp){self.msg("Recovery changed while confirmation was pending; preserved");}else{match fs::remove_file(&rp){Ok(())=>{self.buf_mut().recovery_blocked=false;self.buf_mut().recovery_base=None;self.msg("Recovery file discarded explicitly");},Err(e)=>self.msg(format!("Cannot discard recovery: {e}"))}}}else{self.msg("Recovery preserved");}}else{self.msg("No recovery file");}}},"recover-as"=>if let Some(dest)=command_arg(s,cmd){let answer=self.prompt(&format!("Export recovery to {dest}? Original will remain untouched [y/N] "));if answer.eq_ignore_ascii_case("y"){self.recover_as(&dest)}else{self.msg("Recovery export cancelled; .kvi preserved");}}else{self.msg("Usage: :recover-as FILE")},
+            "saveconfig"|"mkconfig"=>match self.save_config(){Ok(p)=>self.msg(format!("Settings saved to {}",p.display())),Err(e)=>self.msg(format!("Cannot save settings: {e}"))},
             "syntax"|"syn"=>match it.next(){
-                Some("on")=>{if cfg!(feature="syntax"){self.syntax=true;self.msg("Syntax highlighting on")}else{self.msg("This build has no syntax support (rebuild with --features syntax)")}},
-                Some("off")=>{self.syntax=false;self.msg("Syntax highlighting off")},
+                Some("on")=>{if cfg!(feature="syntax"){self.set_syntax(true);self.msg("Syntax highlighting on")}else{self.msg("This build has no syntax support (rebuild with --features syntax)")}},
+                Some("info")=>{
+                    let m=if !self.syntax{"syntax is off; use :syntax on first".to_string()}else{match self.buf().syn.syntax_name(){Some(n)=>format!("syntax: {n}"),None=>"syntax: none detected for this file (plain text)".to_string()}};
+                    self.msg(m);
+                },
+                Some("off")=>{self.set_syntax(false);self.msg("Syntax highlighting off")},
                 _=>self.msg(format!("Usage: :syntax on|off (currently {})",if self.syntax{"on"}else{"off"})),
             },
             "readonly"=>{self.buf_mut().readonly=true;self.msg("Buffer marked read-only")},
@@ -875,7 +1287,7 @@ fn delete_range(
         }
     }
     fn mouse(&mut self,button:u16,x:usize,y:usize,release:bool,wheel:i8){let(_,h)=terminal_size();let content=h.saturating_sub(2);if wheel!=0{let target=(self.buf().y as isize+wheel as isize).clamp(0,self.buf().lines.len().saturating_sub(1) as isize)as usize;let x=self.buf().x;self.move_to(target,x);return;}if !release&&button&3==0&&y<content{let nw=if self.number{self.buf().lines.len().to_string().len()+2}else{0};let yy=self.buf().row_off+y;if yy<self.buf().lines.len(){let line=&self.buf().lines[yy];let xx=screen_char_at(line,self.buf().col_off,x.saturating_sub(nw));self.move_to(yy,xx);}}}
-    fn handle_insert(&mut self,k:Key){match k{Key::Escape=>{self.mode=Mode::Normal;let b=self.buf_mut();b.last_insert_snapshot=false;b.x=b.x.min(b.len().saturating_sub(1));b.clamp();self.msg("");},Key::Enter=>self.newline(),Key::Backspace=>self.backspace(),Key::Delete=>self.delete_char(),Key::Left=>self.move_left(),Key::Right=>{let b=self.buf_mut();if b.x<b.len(){b.x+=1;}},Key::Up=>self.vertical(-1),Key::Down=>self.vertical(1),Key::Home=>self.buf_mut().x=0,Key::End=>{let b=self.buf_mut();b.x=b.len();},Key::PageUp|Key::PageDown=>self.handle_normal(k),Key::Char('\t')=>{for _ in 0..4{self.insert_char(' ');}},Key::Ctrl('S')=>{self.save_file(None,false);},Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),Key::Insert=>{self.overwrite=!self.overwrite;self.msg(if self.overwrite{"-- REPLACE --"}else{"-- INSERT --"});},Key::Char(c)if !c.is_control()=>{if self.overwrite&&self.buf().x<self.buf().len(){self.save_undo_edit();let b=self.buf_mut();b.lines[b.y][b.x]=c;b.x+=1;b.changed();}else{self.insert_char(c);}},_=>{}}}
+    fn handle_insert(&mut self,k:Key){match k{Key::Escape=>{self.mode=Mode::Normal;let b=self.buf_mut();b.last_insert_snapshot=false;b.x=b.x.min(b.len().saturating_sub(1));b.clamp();self.msg("");},Key::Enter=>self.newline(),Key::Backspace=>self.backspace(),Key::Delete=>self.delete_char(),Key::Left=>self.move_left(),Key::Right=>{let b=self.buf_mut();if b.x<b.len(){b.x+=1;}},Key::Up=>self.vertical(-1),Key::Down=>self.vertical(1),Key::Home=>self.buf_mut().x=0,Key::End=>{let b=self.buf_mut();b.x=b.len();},Key::PageUp|Key::PageDown=>self.handle_normal(k),Key::Char('\t')=>self.insert_tab(),Key::Ctrl('S')=>{self.save_file(None,false);},Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),Key::Ctrl('V')=>self.insert_literal(),Key::Ctrl('N')=>self.ai_request(),Key::Ctrl('Y')=>self.ai_accept(),Key::Ctrl('E')=>self.ai_dismiss(),Key::Insert=>{self.overwrite=!self.overwrite;self.msg(if self.overwrite{"-- REPLACE --"}else{"-- INSERT --"});},Key::Char(c)if !c.is_control()=>{if self.overwrite&&self.buf().x<self.buf().len(){self.save_undo_edit();let b=self.buf_mut();b.lines[b.y][b.x]=c;b.x+=1;b.changed();}else{self.insert_char(c);}},_=>{}}}
     fn handle_key(&mut self,k:Key){match self.mode{Mode::Normal=>self.handle_normal(k),Mode::Insert=>self.handle_insert(k),Mode::Visual|Mode::VisualLine=>match k{Key::Escape=>{self.mode=Mode::Normal;self.visual_anchor=None;},Key::Up|Key::Char('k')=>self.vertical(-1),Key::Down|Key::Char('j')=>self.vertical(1),Key::Left|Key::Char('h')=>self.move_left(),Key::Right|Key::Char('l')=>self.move_right(),Key::Char('y')=>self.visual_yank_delete(false),Key::Char('d')|Key::Char('x')=>self.visual_yank_delete(true),Key::Char('p')=>{self.mode=Mode::Normal;self.paste(true);},Key::Char('P')=>{self.mode=Mode::Normal;self.paste(false);},Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),_=>{}},Mode::Command=>{}}}
     fn input(&mut self,k:Key){
         if self.replaying{self.handle_key(k);return;}
@@ -903,7 +1315,7 @@ fn delete_range(
             if b.y>=b.row_off+content{b.row_off=b.y-content+1;}
             if b.x<b.col_off{b.col_off=b.x;}
             let line=&b.lines[b.y];
-            while b.col_off<b.x&&display_col(line,b.x).saturating_sub(display_col(line,b.col_off))>=tw{b.col_off+=1;}
+            let cx=display_col(line,b.x);let mut oc=display_col(line,b.col_off);while b.col_off<b.x&&cx.saturating_sub(oc)>=tw{let ch=line[b.col_off];oc+=if ch=='\t'{tabstop()-(oc%tabstop())}else{char_width(ch)};b.col_off+=1;}
         }
         if self.syntax{
             let b=self.buf_mut();
@@ -945,7 +1357,7 @@ fn delete_range(
                 let mut screen_col=0usize;
                 let mut absolute_col=display_col(line,b.col_off);
                 for (idx,c) in line.iter().enumerate().skip(b.col_off){
-                    let cw=if *c=='\t'{4-(absolute_col%4)}else{char_width(*c)};
+                    let cw=if *c=='\t'{tabstop()-(absolute_col%tabstop())}else{char_width(*c)};
                     if screen_col+cw>avail{break;}
                     let selected=if let Some((a,z))=bounds{
                         if mode==Mode::VisualLine{iy>=a.0&&iy<=z.0}
@@ -963,7 +1375,7 @@ fn delete_range(
                         if k!=cur{r.push_str(fg(k));cur=k;}
                     }
                     if *c=='\t'{for _ in 0..cw{r.push(' ');}}
-                    else if c.is_control(){for _ in 0..cw.max(1){r.push(' ');}}
+                    else if let Some(s)=display_repr(*c){if !selected&&!hit{r.push_str(fg(Hl::Const));cur=Hl::Const;}r.push_str(&s);}
                     else{r.push(*c);}
                     if selected||hit{r.push_str(BASE);cur=Hl::Text;}
                     screen_col+=cw;
@@ -975,7 +1387,7 @@ fn delete_range(
             rows.push(r);
         }
         let mode_name=match mode{Mode::Normal=>"NORMAL",Mode::Insert=>if self.overwrite{"REPLACE"}else{"INSERT"},Mode::Command=>"COMMAND",Mode::Visual=>"VISUAL",Mode::VisualLine=>"V-LINE"};
-        let status=format!(" {}{} | {} | {}:{} | buf {}/{} | kvi {} ",self.current_path(),if b.dirty{" [+]"}else{""},mode_name,b.y+1,b.x+1,self.current+1,self.buffers.len(),VERSION);
+        let status=format!(" {}{}{} | {} | {}:{} | buf {}/{} | kvi {} ",self.current_path(),if b.dirty{" [+]"}else{""},if b.raw{" [binary]"}else{""},mode_name,b.y+1,b.x+1,self.current+1,self.buffers.len(),VERSION);
         let mut sline:String=status.chars().take(w).collect();
         let pad=w.saturating_sub(sline.chars().count());
         for _ in 0..pad{sline.push(' ');}
@@ -1018,18 +1430,20 @@ fn delete_range(
 }
 
 
-fn print_help(){println!("kvi {VERSION}\n\nUsage: kvi [--syntax] [+LINE] [FILE ...]\n\nNormal: h j k l/arrows, w b, 0 ^ $, gg G, i a A I o O, x dd dw d0 d$ dgg dG, cw cc ciw c$, yy p P, v V y d, u Ctrl-R ., / ? n N * #, m' marks, H M L, : commands.\nInsert: Esc, arrows, Home End PageUp PageDown, Backspace Delete Insert(overwrite), Ctrl-S. Bracketed paste is inserted literally as one undo step.\nCommands: :w [FILE], :w! [FILE], :q, :q!, :wq, :e FILE, :bn, :bp, :buffer N, :ls, :set number|nonumber, :s/regex/replacement/g, :%s/regex/replacement/g, :noh, :syntax on|off, :recover, :recover-as FILE, :recover-discard, :help.\n\nFiles: recovery data, backups and metadata live in ~/.kvi/file_backups/ (override the root with KVI_HOME). Nothing is left next to your files except short-lived atomic-write temporaries (.NAME.kvi-tmp-*).\nRecovery: when KVI opens a file and finds unsaved recovery data that matches the file on disk, it loads it into the buffer (marked modified, original untouched; u returns to the on-disk text). If the file changed since, nothing is loaded and the data is kept: use :recover. :q! deletes the recovery data of the buffers you explicitly discard.\nBackups: the previous version of a file is kept in ~/.kvi/file_backups/backups/ before each overwrite (newest 20 kept, older ones only pruned after 7 days).\nSafety: atomic writes, external-change checks, UTF-8 validation, binary-file refusal, consistent LF or CRLF and final-newline preservation; mixed line endings are refused.\nSyntax highlighting (--syntax, :syntax on) needs a build with --features syntax.");}
-fn parse_args()->(Vec<PathBuf>,usize,bool){let mut files=Vec::new();let mut line=1;let mut syntax=false;for a in env::args().skip(1){if a=="--help"||a=="-h"{print_help();process::exit(0);}if a=="--version"||a=="-V"{println!("kvi {VERSION}");process::exit(0);}if a=="--syntax"{syntax=true;continue;}if let Some(n)=a.strip_prefix('+'){if let Ok(v)=n.parse::<usize>(){line=v.max(1);continue;}}if a.starts_with('-'){eprintln!("kvi: unknown option: {a}");process::exit(2);}files.push(PathBuf::from(a));}(files,line,syntax)}
+fn print_help(){println!("kvi {VERSION}\n\nUsage: kvi [-b|--binary] [--syntax] [+LINE] [FILE ...]\n\nNormal: h j k l/arrows, w b, 0 ^ $, gg G, i a A I o O, x dd dw d0 d$ dgg dG, cw cc ciw c$, yy p P, v V y d, u Ctrl-R ., / ? n N * #, m' marks, H M L, : commands.\nInsert: Esc, arrows, Home End PageUp PageDown, Backspace Delete Insert(overwrite), Ctrl-S. Bracketed paste is inserted literally as one undo step.\nCommands: :w [FILE], :w! [FILE], :q, :q!, :wq, :e FILE, :bn, :bp, :buffer N, :ls, :set [tabstop=N] [expandtab|noexpandtab] [number|nonumber] [syntax|nosyntax], :saveconfig, :syntax on|off|info, :s/regex/replacement/g, :%s/regex/replacement/g, :noh, :syntax on|off, :recover, :recover-as FILE, :recover-discard, :help.\n\nFiles: recovery data, backups and metadata live in ~/.kvi/file_backups/ (override the root with KVI_HOME). Nothing is left next to your files except short-lived atomic-write temporaries (.NAME.kvi-tmp-*).\nRecovery: when KVI opens a file and finds unsaved recovery data that matches the file on disk, it loads it into the buffer (marked modified, original untouched; u returns to the on-disk text). If the file changed since, nothing is loaded and the data is kept: use :recover. :q! deletes the recovery data of the buffers you explicitly discard.\nBackups: the previous version of a file is kept in ~/.kvi/file_backups/backups/ before each overwrite (newest 20 kept, older ones only pruned after 7 days).\nSafety: atomic writes, external-change checks, UTF-8 validation, binary-file refusal, consistent LF or CRLF and final-newline preservation; mixed line endings are refused.\nConfig: ~/.kvi/config (or $KVI_HOME/config), key=value lines: tabstop (default 2), expandtab (default on), number, syntax, ai_url, ai_model, ai_tokens. :set changes apply to the session; :saveconfig writes the :set options there and keeps your comments. Makefile and *.go always get real tabs.\nBinary files: files with NUL bytes, invalid UTF-8 or mixed line endings open byte-exact (shown as [binary]; ^@ ^M and <ff> notation) and are written back identically. -b forces this for every file. Insert mode: Ctrl-V inserts the next key literally, Ctrl-V xHH a byte, Ctrl-V uHHHH a code point. Files over 128 MB are refused.\nAI completion: set ai_url (plain http, OpenAI-compatible chat endpoint) in the config; Insert mode Ctrl-N asks, Ctrl-Y accepts, Ctrl-E dismisses. An API key, if the server needs one, goes in the KVI_AI_KEY environment variable.\nSyntax highlighting (--syntax, :syntax on, or syntax=on in the config) needs a build with --features syntax.");}
+fn parse_args()->(Vec<PathBuf>,usize,bool){let mut files=Vec::new();let mut line=1;let mut syntax=false;for a in env::args().skip(1){if a=="--help"||a=="-h"{print_help();process::exit(0);}if a=="--version"||a=="-V"{println!("kvi {VERSION}");process::exit(0);}if a=="-b"||a=="--binary"{FORCE_BINARY.store(true,Ordering::Relaxed);continue;}if a=="--syntax"{syntax=true;continue;}if let Some(n)=a.strip_prefix('+'){if let Ok(v)=n.parse::<usize>(){line=v.max(1);continue;}}if a.starts_with('-'){eprintln!("kvi: unknown option: {a}");process::exit(2);}files.push(PathBuf::from(a));}(files,line,syntax)}
 fn run()->io::Result<()> {
     unsafe { libc::setlocale(libc::LC_CTYPE,b"\0".as_ptr() as *const libc::c_char); }
     let (files,line,syntax)=parse_args();
     let mut ed=Editor::new(files,line);
-    ed.syntax=syntax&&cfg!(feature="syntax");
+    let cfg_note=ed.load_config();
+    ed.syntax=ed.syntax||(syntax&&cfg!(feature="syntax"));
     let mut terminal=Terminal::new()?;
     out("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h");
     ed.acquire_recovery_lock();
     ed.startup_recovery();
     if syntax&&!cfg!(feature="syntax"){ed.msg("This build has no syntax support (rebuild with --features syntax)");}
+    if let Some(n)=cfg_note{if ed.status.starts_with("KVI ready"){ed.msg(n);}}
     ed.current=0;
 
     let mut last_size=terminal_size();
@@ -1038,8 +1452,9 @@ fn run()->io::Result<()> {
         let key:Option<Key>=loop {
             let old_status=ed.status.clone();
             ed.autosave();
+            if ed.poll_ai(){ed.render();}
             if ed.status!=old_status { ed.render(); }
-            match wait_for_input(500) {
+            match wait_for_input(if ed.ai_rx.is_some(){100}else{500}) {
                 Ok(true)=>match read_key(){
                     Ok(k)=>break Some(k),
                     Err(e)=>{ed.msg(format!("Input error: {e}"));break None;}
@@ -1053,6 +1468,7 @@ fn run()->io::Result<()> {
             }
         };
         let Some(k)=key else { break; };
+        if ed.ai_suggestion.is_some()&&k!=Key::Ctrl('Y'){ed.ai_suggestion=None;ed.msg("");}
         match k {
             Key::Ctrl('S')=>{ed.save_file(None,false);},
             Key::Paste=>{let t=take_paste();ed.paste_text(&t);},
@@ -1100,4 +1516,42 @@ mod tests {
         assert_eq!(take_paste(), "dd\n\tx:q!");
         assert_eq!(read_key().unwrap(), Key::Char('j'));
     }
+}
+
+#[cfg(test)]
+mod binary_tests {
+    use super::*;
+    fn roundtrip(data:&[u8])->(bool,Vec<u8>){
+        let d=split_content(data,false).unwrap();
+        let raw=d.raw;
+        (raw,to_file_bytes(&serialize(&d.lines,d.eol,d.final_nl),raw))
+    }
+    #[test] fn nul_and_invalid_utf8_roundtrip_byte_exact(){
+        let data:Vec<u8>=vec![0x00,0xff,b'a',b'\n',0xc3,0x28,b'\r',b'\n',0x80,b'z'];
+        let (raw,back)=roundtrip(&data);
+        assert!(raw); assert_eq!(back,data);
+    }
+    #[test] fn no_trailing_newline_is_preserved(){ let (_,back)=roundtrip(b"\x00abc"); assert_eq!(back,b"\x00abc".to_vec()); }
+    #[test] fn mixed_line_endings_open_raw_and_roundtrip(){
+        let data=b"a\r\nb\nc\r\n".to_vec();
+        let (raw,back)=roundtrip(&data);
+        assert!(raw); assert_eq!(back,data);
+    }
+    #[test] fn plain_text_stays_text(){
+        let d=split_content(b"a\r\nb\r\n",false).unwrap();
+        assert!(!d.raw); assert!(d.eol==Eol::Crlf); assert!(d.final_nl);
+        let d=split_content("héllo\n".as_bytes(),false).unwrap();
+        assert!(!d.raw);
+    }
+    #[test] fn dash_b_forces_raw(){ let d=split_content(b"plain\n",true).unwrap(); assert!(d.raw); }
+    #[test] fn private_use_collision_is_refused(){
+        let mut data="x".as_bytes().to_vec(); data.extend_from_slice("\u{F0041}".as_bytes()); data.push(0xff);
+        assert!(split_content(&data,false).is_err());
+    }
+    #[test] fn json_roundtrip_and_extract(){
+        assert_eq!(json_escape("a\"b\\c\nd"),"a\\\"b\\\\c\\nd");
+        let body=r#"{"choices":[{"message":{"role":"assistant","reasoning_content":"x","content":"fn a() {\n}\u00e9"}}]}"#;
+        assert_eq!(extract_content(body).unwrap(),"fn a() {\n}é");
+    }
+    #[test] fn chunked_body_is_decoded(){ assert_eq!(dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),b"Wikipedia".to_vec()); }
 }
