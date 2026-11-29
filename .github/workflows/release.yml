@@ -113,6 +113,7 @@ jobs:
 
           cross build \
             --locked \
+            --features syntax \
             --release \
             --target "$TARGET" \
             "${BIN_ARGS[@]}"
