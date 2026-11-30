@@ -1,823 +1,242 @@
 🇺🇸 English | [🇪🇸 Español](KVI.es.md) | [🇷🇺 Русский](KVI.ru.md) | [🇨🇳 简体中文](KVI.zh-CN.md)
 
-# KVI — Terminal Text Editor
+# KVI
 
-**KVI** is a lightweight, standalone, Vim-style terminal text editor included with Kyanite Linux.
+KVI is a small, fast text editor for the terminal, written in Rust and inspired by `vi`/`vim`. It sits between the two: more comfortable than plain `vi` (a built-in theme, syntax highlighting, mouse, line wrapping, several files) but much lighter than Vim. It is part of `uutils-extra` and is designed for Kyanite Linux, yet it runs in any Linux terminal, including Termux on Android.
 
-Designed to be small, fast, practical and dependable, KVI provides familiar Vim-inspired editing commands, syntax highlighting, binary-safe editing, automatic recovery, persistent backups and optional AI-assisted code completion.
+Its first rule is **never lose your data**: atomic saves, backups, crash recovery and no silent overwrites.
 
-KVI is part of the `uutils-extra` project and provides Kyanite users with a native text-editing tool without requiring a separate editor installation.
-
-## Table of Contents
-
-- [Features](#features)
-- [Installation](#installation)
-- [Getting Started](#getting-started)
-- [Editor Modes](#editor-modes)
-- [Keyboard Shortcuts](#keyboard-shortcuts)
-- [File Management](#file-management)
-- [Binary File Support](#binary-file-support)
-- [Syntax Highlighting](#syntax-highlighting)
-- [Configuration](#configuration)
-- [AI Code Completion](#ai-code-completion)
-- [Automatic Recovery and Backups](#automatic-recovery-and-backups)
-- [Data Safety](#data-safety)
-- [Roadmap](#roadmap)
-
----
+KVI does not try to replace Vim. It is meant to be fully usable for everyday work until you decide you need Vim or Neovim.
 
 ## Features
 
-KVI includes:
+- Modal editing like Vim: Normal mode, Insert mode and `:` commands. Arrow keys and mouse work too.
+- One built-in colour theme, inspired by Vim's `habamax`.
+- Long lines wrap, with a small left margin and a faint bar in the last column (Vim's `colorcolumn`).
+- Several files at once: `kvi a.txt b.txt`, then `:n` and `:N`.
+- Syntax highlighting (optional, off by default).
+- Binary files and files that are not UTF-8 are opened and saved byte for byte.
+- Read-only viewer for huge files (gigabytes or terabytes) with fast search.
+- Bracketed paste: pasted text is inserted literally, as a single undo step.
+- Safe writing: atomic saves, change detection, backups and automatic crash recovery.
+- Optional AI completion with OpenAI, Anthropic Claude, Google Gemini or any OpenAI-compatible server.
+- A configuration file you can create with one command.
 
-- Vim-inspired modal editing.
-- Normal, Insert, Replace and Visual modes.
-- Keyboard navigation and mouse support.
-- Multiple buffers in a single session.
-- Undo and redo.
-- Search using regular expressions.
-- Search highlighting.
-- Regular-expression substitutions.
-- Line and character-wise selections.
-- Configurable indentation and tab handling.
-- Optional syntax highlighting powered by Syntect.
-- Automatic syntax detection based on filenames and extensions.
-- Byte-exact editing of binary and non-UTF-8 files.
-- Automatic recovery snapshots.
-- Persistent file backups.
-- Protection against accidental overwrites.
-- Detection of external file modifications.
-- Atomic file saving.
-- Optional AI-assisted code completion.
-- Lightweight standalone implementation.
-
-## Installation
-
-KVI is included in Kyanite Linux as part of its additional utilities.
-
-If you are using Kyanite, simply run:
+## Build
 
 ```sh
-kvi
+cargo build --release                      # binary: target/release/kvi
+cargo build --release --features syntax    # with syntax highlighting
+cargo test                                 # run the tests
 ```
 
-To edit a file:
+Syntax highlighting is an optional Cargo feature (it uses the `syntect` crate). If your `Cargo.toml` lists it in `default`, a plain `cargo build --release` includes it and `--no-default-features` removes it. Without it, `--syntax` and `:syntax on` only show a message.
+
+## Quick start
 
 ```sh
-kvi filename.txt
+kvi file.txt                 # open a file
+kvi a.txt b.txt c.txt        # open several files
+kvi +120 file.txt            # open and go to line 120
+kvi -b firmware.bin          # force binary (byte-exact) mode
+kvi --view huge.log          # force the read-only viewer
+kvi --help                   # complete help
+kvi --config-demo            # print a complete demo configuration file
+kvi --config-path            # print where the configuration file lives
 ```
 
-To open several files:
-
-```sh
-kvi file1.txt file2.txt file3.txt
-```
-
-To open a file at a specific line:
-
-```sh
-kvi +42 filename.rs
-```
-
-### Command-line options
-
-| Option | Description |
-|---|---|
-| `-h`, `--help` | Display help |
-| `-V`, `--version` | Display version |
-| `-b`, `--binary` | Force binary mode |
-| `--syntax` | Enable syntax highlighting |
-| `+LINE` | Open at a specific line |
-
-## Getting Started
-
-KVI follows the familiar Vim editing model.
-
-When launched, the editor starts in Normal mode.
-
-The most important operations are:
-
-| Key | Action |
-|---|---|
-| `i` | Insert before cursor |
-| `a` | Insert after cursor |
-| `o` | Open a new line below |
-| `O` | Open a new line above |
-| `Esc` | Return to Normal mode |
-| `:w` | Save |
-| `:q` | Quit |
-| `:wq` | Save and quit |
-| `:q!` | Force quit and discard changes |
-
-To create and edit a file:
-
-```sh
-kvi example.txt
-```
-
-Press `i` to enter Insert mode, write your text, press `Esc`, and type:
-
-```vim
-:wq
-```
-
-## Editor Modes
+## Keys
 
 ### Normal mode
 
-Normal mode is the main navigation and command mode.
-
-It provides movement, deletion, copying, pasting, searching, selections and other editing operations.
+| Keys | Action |
+|---|---|
+| `h j k l`, arrows | Move |
+| `w` `b` | Next / previous word |
+| `0` `^` `$` | Start of line / first non-blank / end of line |
+| `gg` `G` | First / last line |
+| `H` `M` `L` | Top / middle / bottom of the screen |
+| `PageUp` `PageDown`, mouse wheel | Scroll |
+| mouse click | Place the cursor |
+| `i` `a` `I` `A` `o` `O` | Enter Insert mode |
+| `x` `dd` `dw` `d0` `d$` `dgg` `dG` | Delete |
+| `cw` `cc` `ciw` `c$` `C` `D` `s` `S` | Change |
+| `r` `J` | Replace a character / join lines |
+| `yy` `p` `P` | Copy line / paste after / paste before |
+| `v` `V`, then `y` or `d` | Select characters / lines, copy or delete |
+| `u` `Ctrl-R` `.` | Undo / redo / repeat last change |
+| `/` `?` `n` `N` `*` `#` | Search (regular expressions) |
+| `m` | Set a mark |
+| `:` | Command line |
 
 ### Insert mode
 
-Insert mode allows direct text entry.
-
-Supported operations include:
-
-- Text insertion.
-- Newline insertion.
-- Backspace and Delete.
-- Tab handling.
-- Cursor navigation.
-- Overwrite mode using the Insert key.
-- Literal character insertion using Ctrl-V.
-- AI-assisted completion.
-
-Bracketed terminal paste is inserted as literal text and treated as a single undo operation.
-
-### Replace mode
-
-Press `Insert` while editing to toggle between insertion and character replacement.
-
-### Visual mode
-
-Visual mode allows character-wise selection.
-
-Press `v` to start selecting text.
-
-### Visual Line mode
-
-Press `V` to select complete lines.
-
-Both visual modes support copying, deleting and pasting selections.
-
-## Keyboard Shortcuts
-
-### Navigation
-
-| Key | Action |
+| Keys | Action |
 |---|---|
-| `h` / Left | Move left |
-| `j` / Down | Move down |
-| `k` / Up | Move up |
-| `l` / Right | Move right |
-| `w` | Move forward by word |
-| `b` | Move backward by word |
-| `0` | Beginning of line |
-| `^` | First non-whitespace character |
-| `$` | End of line |
-| `gg` | First line |
-| `G` | Last line |
-| `H` | Top of visible screen |
-| `M` | Middle of visible screen |
-| `L` | Bottom of visible screen |
-| `PageUp` | Scroll up |
-| `PageDown` | Scroll down |
+| `Esc` | Back to Normal mode |
+| Arrows, `Home`, `End`, `PageUp`, `PageDown`, `Backspace`, `Delete` | Move and delete |
+| `Insert` | Switch insert / overwrite |
+| `Tab` | Spaces up to the next tab stop (see `tabstop` and `expandtab`) |
+| `Ctrl-V` then a key | Insert that key literally: `Ctrl-V Tab` (real tab), `Ctrl-V Enter` (`^M`) |
+| `Ctrl-V x41` | Insert the byte `0x41` |
+| `Ctrl-V u00e9` | Insert the Unicode character U+00E9 |
+| `Ctrl-S` | Save |
+| `Ctrl-N`, `Ctrl-Y`, `Ctrl-E` | Ask the AI / accept the suggestion / dismiss it |
 
-### Insertion
-
-| Key | Action |
-|---|---|
-| `i` | Insert at cursor |
-| `a` | Append after cursor |
-| `I` | Insert at first non-whitespace character |
-| `A` | Append at end of line |
-| `o` | New line below |
-| `O` | New line above |
-
-### Deletion
+## Commands
 
 | Command | Action |
 |---|---|
-| `x` | Delete character |
-| `s` | Delete character and enter Insert mode |
-| `dd` | Delete current line |
-| `dw` | Delete to next word |
-| `d0` | Delete to beginning of line |
-| `d$` | Delete to end of line |
-| `dgg` | Delete from current line to beginning |
-| `dG` | Delete from current line to end |
-| `D` | Delete to end of line |
-| `C` | Delete to end of line and enter Insert mode |
-| `S` | Change entire line |
-
-### Change operations
-
-| Command | Action |
-|---|---|
-| `cw` | Change word |
-| `cc` | Change entire line |
-| `ciw` | Change inner word |
-| `c$` | Change to end of line |
-
-### Copy and paste
-
-| Command | Action |
-|---|---|
-| `yy` | Copy current line |
-| `p` | Paste after cursor |
-| `P` | Paste before cursor |
-| `v` | Start character-wise selection |
-| `V` | Start line-wise selection |
-| `y` | Copy selection |
-| `d` | Delete selection |
-
-### Undo and redo
-
-| Key | Action |
-|---|---|
-| `u` | Undo |
-| `Ctrl-R` | Redo |
-| `.` | Repeat last change |
-
-KVI maintains an undo history of up to 200 snapshots, with a reduced history limit for particularly large buffers.
-
-### Search
-
-| Command | Action |
-|---|---|
-| `/pattern` | Search forward |
-| `?pattern` | Search backward |
-| `n` | Repeat search forward |
-| `N` | Repeat search backward |
-| `*` | Search forward for word under cursor |
-| `#` | Search backward for word under cursor |
+| `:w [file]`, `:w! [file]` | Save (`!` overrides the safety checks) |
+| `:q`, `:q!` | Quit / quit and discard changes |
+| `:wq`, `:x` | Save and quit |
+| `:e file` | Open a file |
+| `:ls` | List the open files |
+| `:n` `:N` | Next / previous file (also `:next`, `:prev`, `:first`, `:last`) |
+| `:bn` `:bp` `:buffer N` | Next / previous buffer, go to buffer N |
+| `:120` (any number) | Go to that line |
+| `:s/re/new/g`, `:%s/re/new/g` | Substitute in the line / in the whole file |
 | `:noh` | Clear search highlighting |
-
-Search patterns use regular expressions.
-
-### Additional operations
-
-| Key | Action |
-|---|---|
-| `J` | Join current line with next line |
-| `~` | Toggle character case |
-| `r` followed by a character | Replace character |
-| `m` followed by a character | Set mark |
-| `'` followed by a character | Jump to mark |
-
----
-
-## File Management
-
-KVI supports multiple buffers in one session.
-
-### Commands
-
-| Command | Description |
-|---|---|
-| `:w` | Save current file |
-| `:w FILE` | Save to another filename |
-| `:w!` | Force save |
-| `:w! FILE` | Force save to another filename |
-| `:q` | Quit |
-| `:q!` | Force quit |
-| `:wq` | Save and quit |
-| `:wq!` | Force save and quit |
-| `:x` | Save and quit |
-| `:x!` | Force save and quit |
-| `:e FILE` | Open another file in a new buffer |
-| `:bn` | Next buffer |
-| `:bp` | Previous buffer |
-| `:buffer N` | Switch to buffer N |
-| `:ls` | List open buffers |
-
-KVI preserves existing buffers when opening additional files.
-
-### Regular-expression substitutions
-
-Replace the first matching occurrence on the current line:
-
-```vim
-:s/old/new/
-```
-
-Replace all matching occurrences on the current line:
-
-```vim
-:s/old/new/g
-```
-
-Replace the first matching occurrence on every line:
-
-```vim
-:%s/old/new/
-```
-
-Replace all matching occurrences throughout the buffer:
-
-```vim
-:%s/old/new/g
-```
-
----
-
-## Binary File Support
-
-KVI supports editing files containing arbitrary bytes, including data that is not valid UTF-8.
-
-Binary mode is automatically activated when a file contains:
-
-- NUL bytes.
-- Invalid UTF-8 sequences.
-- Mixed LF and CRLF line endings.
-
-These files are opened in byte-exact mode and identified by `[binary]` in the status bar.
-
-### Byte preservation
-
-Invalid bytes are represented internally without losing their original values.
-
-When saving, the original byte sequence is reconstructed.
-
-This preserves:
-
-- NUL bytes.
-- Invalid UTF-8 sequences.
-- Mixed line endings.
-- Files without a trailing newline.
-- Original byte values.
-
-### Binary display notation
-
-KVI uses familiar control-character notation:
-
-| Byte / character | Display |
-|---|---|
-| NUL | `^@` |
-| CR | `^M` |
-| ESC | `^[` |
-| DEL | `^?` |
-| Invalid byte `FF` | `<ff>` |
-
-### Force binary mode
-
-To open any file in binary mode:
-
-```sh
-kvi -b filename
-```
-
-Or:
-
-```sh
-kvi --binary filename
-```
-
-### Literal character insertion
-
-In Insert mode, Ctrl-V allows literal input.
-
-| Input | Action |
-|---|---|
-| `Ctrl-V` followed by a key | Insert that key literally |
-| `Ctrl-V xHH` | Insert a byte using hexadecimal notation |
-| `Ctrl-V uHHHH` | Insert a Unicode code point |
-
-For example:
-
-```text
-Ctrl-V x41
-```
-
-Inserts the hexadecimal byte `41`.
-
-```text
-Ctrl-V u00e9
-```
-
-Inserts the Unicode character `é`.
-
-### Current file size limit
-
-The current implementation supports opening files up to 128 MiB.
-
-Larger-file support is part of the development roadmap.
-
----
-
-## Syntax Highlighting
-
-KVI optionally supports syntax highlighting through Syntect.
-
-The editor automatically detects syntax using filenames, extensions and file contents.
-
-Supported detection includes programming languages, configuration files and markup formats.
-
-Examples include:
-
-- Rust
-- C
-- C++
-- JavaScript
-- TypeScript (using JavaScript syntax)
-- Python
-- Java
-- Go
-- Shell scripts
-- TOML
-- YAML
-- JSON
-- Markdown
-- HTML
-- CSS
-- XML
-- Makefiles
-
-Markdown highlighting includes headings, bold and italic text, quotations, code blocks, links and list markers.
-
-### Enabling syntax highlighting
-
-From the command line:
-
-```sh
-kvi --syntax filename.rs
-```
-
-Inside the editor:
-
-```vim
-:syntax on
-```
-
-Disable it:
-
-```vim
-:syntax off
-```
-
-Check detected syntax:
-
-```vim
-:syntax info
-```
-
-Syntax highlighting requires a build compiled with the `syntax` feature.
-
-A lightweight build without syntax highlighting is also available.
-
----
+| `:set` | Show the settings; `:set option` or `:set option=value` changes one |
+| `:saveconfig` | Write the settings to the configuration file |
+| `:syntax on`, `:syntax off`, `:syntax info` | Syntax highlighting; `info` names the detected syntax |
+| `:readonly`, `:writable` | Mark the buffer read-only / writable |
+| `:recover`, `:recover-as file`, `:recover-discard` | Crash recovery |
+| `:help` | Short reminder |
+
+## Several files
+
+`kvi a.txt b.txt` opens every file as a buffer. `:n` goes to the next file and `:N` to the previous one; they do not wrap around. `:ls` lists them and the status line shows `buf 1/2`. Modified buffers are kept when you switch, and `:q` refuses to quit while any of them has unsaved changes.
 
 ## Configuration
 
-KVI stores its configuration in:
+KVI reads `~/.kvi/config` (or `$KVI_HOME/config`). To create a complete, commented file with every option:
+
+```sh
+mkdir -p ~/.kvi && kvi --config-demo > ~/.kvi/config
+```
+
+The file has one `key=value` per line; `#` starts a comment. Uncommented lines in the demo are the **default** values; options that have no fixed default are included commented out.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `tabstop` | `2` | Width of a tab and of the Tab key (1 to 16) |
+| `expandtab` | `on` | Tab inserts spaces (`off`: a real tab). Makefile and `*.go` always use real tabs |
+| `number` | `off` | Line numbers |
+| `wrap` | `on` | Wrap long lines (`off`: scroll horizontally) |
+| `bar` | `on` | Faint bar in the last column |
+| `columns` | `auto` | Text width: `auto` (terminal width, or 87 if it cannot be detected) or 20 to 500 |
+| `syntax` | `off` | Syntax highlighting |
+| `syntax_max_lines` | `200000` | No highlighting beyond this line |
+| `max_file_mb` | automatic | Largest file opened in the editor. Automatic: 1/24 of the free RAM, between 32 and 256 MB |
+| `chunk_mb` | `4` | Cache chunk size of the large-file viewer (1 to 1024) |
+| `ai_provider` | (empty) | `openai`, `anthropic` or `gemini`; empty detects it from `ai_url` |
+| `ai_url` | (empty) | Endpoint; empty uses the provider's official URL; `{model}` is replaced by `ai_model` |
+| `ai_model` | (empty) | Model name (required for `anthropic` and `gemini`) |
+| `ai_tokens` | `256` | Maximum tokens of one suggestion |
+| `ai_key_env` | (empty) | Name of the environment variable that holds the API key |
+
+Inside the editor, `:set` changes a setting for the current session and `:saveconfig` writes `tabstop`, `expandtab`, `number`, `wrap`, `bar`, `columns` and `syntax` to the file. Your comments and every other line are kept.
+
+## Layout
+
+Long lines wrap at the text width. There is a one-column margin on the left (like Vim's `foldcolumn=1`) and a faint bar in the last column (like `colorcolumn`).
+
+The bar is only visible in cells that contain no text. When a wrapped line fills a row, its text covers the bar; when a row shows the bar, the line ended there. That makes it easy to tell whether a line continues on the next row.
+
+`columns=auto` adapts to the terminal width and falls back to 87 columns when the width cannot be detected. `:set columns=87` fixes it; if it is narrower than the terminal, the rest of the screen stays empty. `:set nobar` hides the bar and `:set nowrap` switches to horizontal scrolling.
+
+## Syntax highlighting
+
+It needs a build with the `syntax` feature and is off by default. Enable it with `--syntax`, `:syntax on` or `syntax=on`. The palette is sober and inspired by habamax. If a file is not highlighted, `:syntax info` shows which syntax was detected (or that none was).
+
+The bundled syntax set may not cover every language; some extensions are mapped to the closest one (for example TypeScript to JavaScript and Kotlin to Java), and unknown formats are shown as plain text. Highlighting never changes the file and never blocks editing. For speed, highlighting stops after `syntax_max_lines` lines.
+
+## Binary files
+
+Files that contain NUL bytes, invalid UTF-8 or mixed line endings are opened **byte-exact** instead of being refused: the status line shows `[binary]`, control bytes are shown as `^@`, `^M`, `^[` and invalid bytes as `<ff>`. When you save, the file is written back identical, with no change of encoding or line endings. `-b` forces this mode for any file. In Insert mode, `Ctrl-V xHH` inserts a byte.
+
+## Large files
+
+Editing keeps the whole file in memory, so the editor is limited by `max_file_mb`. A bigger file (or any file when you use `--view`) opens in a **read-only viewer** that never loads the file. It keeps in memory only the first chunk, the last chunk and a few chunks around the cursor, and reads the rest from disk. Files of gigabytes or terabytes open instantly.
+
+| Keys | Action |
+|---|---|
+| `j` `k`, arrows, mouse wheel | Scroll by line |
+| `Space` / `b`, `PageDown` / `PageUp` | Scroll by page |
+| `d` / `u` | Half page down / up |
+| `g` / `G` | Start / end of the file |
+| `h` / `l` | Scroll sideways |
+| `/` `?` | Search forward / backward (regular expression) |
+| `n` `N` | Next / previous match, continuing from where you are |
+| `:120` | Go to line 120 (in hex view: byte offset 120) |
+| `:0x1F00` | Go to a byte offset |
+| `:50%` | Go to a percentage of the file |
+| `:$` | End of the file |
+| `x` | Switch to hex view and back |
+| `q` | Leave the viewer |
+
+Searching with `/text` and pressing `n` repeatedly continues from the last match, so jumping from result to result stays fast even in a huge file. A long scan shows its progress and any key cancels it. Matches are highlighted. The speed of a scan is limited by the disk and by the regular expression.
+
+The viewer shows byte offsets and percentages instead of line numbers, has no syntax highlighting, and matches cannot span several lines.
+
+## AI completion
+
+In Insert mode press `Ctrl-N` to ask for a completion, `Ctrl-Y` to accept it and `Ctrl-E` (or any other key) to dismiss it. The request runs in the background, so the editor never freezes. If you move the cursor or edit the line meanwhile, the suggestion is discarded. Accepting inserts it as a single undo step.
+
+Supported APIs: OpenAI and any OpenAI-compatible server (OpenRouter, Groq, Mistral, DeepSeek, Ollama, llama-server and others), Anthropic Claude and Google Gemini. Examples for `~/.kvi/config`:
+
+```ini
+# OpenAI
+ai_provider=openai
+ai_model=YOUR_MODEL_NAME
+
+# Anthropic Claude
+ai_provider=anthropic
+ai_model=YOUR_MODEL_NAME
+
+# Google Gemini
+ai_provider=gemini
+ai_model=YOUR_MODEL_NAME
+
+# Any OpenAI-compatible server, local or remote
+ai_url=http://127.0.0.1:8080/v1/chat/completions
+```
+
+The API key is read from the environment, never from the configuration file: `KVI_AI_KEY` (overrides everything), the variable named by `ai_key_env`, or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`. Export it before starting KVI.
+
+`https` endpoints use the system `curl` (KVI contains no TLS code, which keeps the binary small); plain `http` endpoints, such as a local server, work without it. About 150 lines before and 50 lines after the cursor are sent to the endpoint you configured. Raise `ai_tokens` for models that think before answering.
+
+## Recovery and backups
+
+Everything KVI stores lives in `~/.kvi/` (or `$KVI_HOME/`), not next to your files:
 
 ```text
 ~/.kvi/config
+~/.kvi/file_backups/recovery/    recovery data of unsaved work
+~/.kvi/file_backups/backups/     previous versions of the files you saved
+~/.kvi/file_backups/metadata/    which file each recovery belongs to
 ```
 
-Alternatively, setting `KVI_HOME` changes the configuration and data root.
+The only thing created beside your file is the short-lived temporary `.NAME.kvi-tmp-*` used for the atomic write.
 
-Configuration uses simple `key=value` entries.
+- Saving is atomic, detects changes made by other programs and keeps the previous version in `backups/` (the newest 20 are kept, and older ones are only pruned after 7 days).
+- Unsaved work is autosaved. When you open a file whose recovery matches the file on disk, the recovery is loaded into the buffer marked as modified, without touching the original; `u` returns to the text on disk.
+- If the file has changed since, nothing is loaded and nothing is deleted. `:recover` shows the facts and asks before replacing anything, and `:recover` also lists the recoveries of files that are not open.
+- `:q!` deletes the recovery data of the buffers you explicitly discard.
 
-### Available options
+## Environment variables
 
-| Option | Default | Description |
-|---|---|---|
-| `tabstop` | `2` | Tab width |
-| `expandtab` | `on` | Convert Tab into spaces |
-| `number` | `off` | Display line numbers |
-| `syntax` | `off` | Enable syntax highlighting |
-| `ai_url` | Empty | AI completion endpoint |
-| `ai_model` | Empty | AI model identifier |
-| `ai_tokens` | `128` | Maximum completion tokens |
-
-Example configuration:
-
-```ini
-# KVI configuration
-
-tabstop=4
-expandtab=on
-number=on
-syntax=on
-
-# AI completion
-ai_url=http://127.0.0.1:8080/v1/chat/completions
-ai_model=qwen2.5-coder
-ai_tokens=128
-```
-
-### Session settings
-
-Settings can also be changed directly inside KVI.
-
-```vim
-:set
-:set tabstop=4
-:set expandtab
-:set noexpandtab
-:set number
-:set nonumber
-:set syntax
-:set nosyntax
-```
-
-The following aliases are available:
-
-- `ts` for `tabstop`.
-- `et` for `expandtab`.
-- `nu` for `number`.
-
-Tab width accepts values from 1 to 16.
-
-### Saving configuration
-
-Changes made with `:set` apply to the current session.
-
-To persist them:
-
-```vim
-:saveconfig
-```
-
-This updates the editor settings while preserving comments and unrelated configuration entries, including AI settings.
-
-### Special indentation handling
-
-Makefiles and Go source files always use real tab characters, regardless of the `expandtab` setting.
-
-For other files, Tab inserts spaces by default, aligned to the next configured tab stop.
-
----
-
-## AI Code Completion
-
-KVI includes optional AI-assisted inline code completion.
-
-It works with OpenAI-compatible chat completion endpoints, including local inference servers and compatible gateways.
-
-No additional editor dependencies are required for the completion implementation.
-
-### Configuration
-
-Add the following to `~/.kvi/config`:
-
-```ini
-ai_url=http://127.0.0.1:8080/v1/chat/completions
-ai_model=qwen2.5-coder
-ai_tokens=128
-```
-
-The endpoint must support plain HTTP.
-
-For example, it can point to a local llama-server instance or another compatible service.
-
-If authentication is required, provide the API key through:
-
-```sh
-export KVI_AI_KEY="your-api-key"
-```
-
-The key is not stored in the KVI configuration file.
-
-### Keyboard shortcuts
-
-AI completion is available in Insert mode.
-
-| Key | Action |
+| Variable | Meaning |
 |---|---|
-| `Ctrl-N` | Request completion |
-| `Ctrl-Y` | Accept suggestion |
-| `Ctrl-E` | Dismiss suggestion |
-
-### How it works
-
-1. Press Ctrl-N at the desired insertion point.
-2. KVI sends the surrounding source context to the configured endpoint.
-3. The request runs asynchronously.
-4. The suggestion appears when available.
-5. Press Ctrl-Y to insert it or Ctrl-E to dismiss it.
-
-The editor remains responsive while waiting for the response.
-
-If the cursor or current line changes while the request is running, the suggestion is discarded to prevent inserting outdated content.
-
-### Privacy and context
-
-AI completion sends a limited portion of the current file:
-
-- Up to 150 lines before the cursor.
-- Up to 50 lines after the cursor.
-- Up to 6,000 characters of preceding context.
-- Up to 2,000 characters of following context.
-
-Only the configured endpoint receives this information.
-
-Users should configure an endpoint they trust, preferably a local service when working with private source code.
-
----
-
-## Automatic Recovery and Backups
-
-KVI includes persistent recovery and backup mechanisms designed to protect user data.
-
-### Automatic recovery
-
-Modified buffers are periodically saved to recovery snapshots.
-
-Recovery saves occur after a number of changes or when the editor has been idle.
-
-Recovery data includes:
-
-- Buffer contents.
-- Cursor position.
-- Original file fingerprint.
-- Line-ending information.
-- Final newline state.
-- Binary-mode information.
-
-If KVI detects recovery data corresponding to the exact original file contents, it can automatically restore the unsaved buffer.
-
-The original file remains untouched.
-
-The recovered buffer is marked as modified, and `u` can undo the recovery operation.
-
-### Manual recovery
-
-Use:
-
-```vim
-:recover
-```
-
-KVI displays recovery information and explicitly asks for confirmation before replacing the current buffer.
-
-If the original file has changed since the recovery snapshot was created, the difference is reported and the recovery data is preserved.
-
-### Recovery export
-
-To export recovery data to another file:
-
-```vim
-:recover-as recovered.txt
-```
-
-KVI asks for confirmation before exporting.
-
-The original recovery data remains untouched.
-
-### Recovery management
-
-| Command | Description |
-|---|---|
-| `:recover` | Inspect and restore recovery data |
-| `:recover-as FILE` | Export recovery data |
-| `:recover-discard` | Discard current recovery data |
-| `:recover` without a matching recovery | No recovery is applied |
-
-KVI can also identify pending recovery data from previously opened files.
-
-### Backup system
-
-Before overwriting an existing file, KVI creates a backup of its previous contents.
-
-Backups are stored centrally:
-
-```text
-~/.kvi/file_backups/backups/
-```
-
-The backup system:
-
-- Preserves previous file contents.
-- Keeps up to the newest 20 backups per file.
-- Only prunes excess backups when they are older than seven days.
-- Keeps backups separate from the user's working directories.
-
-### Storage layout
-
-```text
-~/.kvi/
-├── config
-└── file_backups/
-    ├── recovery/
-    ├── backups/
-    └── metadata/
-```
-
-To change the data root, set:
-
-```sh
-export KVI_HOME=/path/to/kvi-data
-```
-
-The configuration file and recovery storage will use that location.
-
----
-
-## Data Safety
-
-Protecting user files is a central design priority in KVI.
-
-### Atomic saving
-
-File writes use temporary files and atomic replacement.
-
-This helps prevent partially written files from replacing valid originals.
-
-### External modification detection
-
-KVI tracks the original file and checks whether it has changed outside the editor.
-
-If an external modification is detected, a normal save is refused.
-
-The user must explicitly request a forced save with `:w!`, which requires confirmation when an external conflict exists.
-
-### Overwrite protection
-
-When saving to an existing destination, KVI asks before overwriting it.
-
-A backup is created before replacing an existing file.
-
-### Recovery protection
-
-Recovery data is protected against accidental replacement.
-
-KVI uses ownership locks to coordinate editing sessions and avoid competing recovery writes.
-
-Recovery files are also validated before restoration.
-
-### File format preservation
-
-KVI preserves:
-
-- UTF-8 text.
-- LF line endings.
-- CRLF line endings.
-- The absence of a final newline.
-- Original bytes in binary mode.
-
-These protections help maintain the integrity of files during normal editing and saving.
-
----
-
-## Roadmap
-
-KVI is under active development, with a focus on expanding its capabilities while keeping the editor lightweight and dependable.
-
-### Large binary file support
-
-One of the main upcoming development areas is support for extremely large binary files, including files measured in gigabytes.
-
-The objective is to move beyond the current in-memory editing model and introduce an architecture suitable for handling large files efficiently.
-
-Planned areas of work include:
-
-- Large-file handling without loading entire files into memory.
-- Efficient navigation through large binary data.
-- Scalable editing operations.
-- Efficient rendering of large files.
-- Memory usage management.
-- Preserving byte-exact editing guarantees.
-
-### Language Server Protocol (LSP)
-
-Planned language-server integration to provide advanced programming-language features.
-
-Potential capabilities include:
-
-- Code completion.
-- Diagnostics.
-- Go to definition.
-- Find references.
-- Hover information.
-- Document synchronization.
-- Integration with servers such as rust-analyzer, clangd and gopls.
-
-### Continued development
-
-Other areas of interest include further Vim compatibility, editor usability improvements, additional language support and performance optimizations.
-
----
-
-## Project
-
-KVI is developed as part of:
-
-**uutils-extra**
-
-Repository:
-
-https://github.com/StringManolo/uutils-extra
-
-KVI is included in Kyanite Linux, providing users with a built-in terminal text editor.
-
-**Kyanite Linux:**
-
-https://github.com/StringManolo/kyanite
-
----
-
-*KVI — A small, capable and dependable terminal editor.*
+| `KVI_HOME` | Directory used instead of `~/.kvi` |
+| `KVI_MAX_FILE_MB` | Overrides `max_file_mb` |
+| `KVI_AI_KEY` | API key for AI completion |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Provider keys |
+
+## Limits
+
+- Editing is limited by memory (`max_file_mb`); bigger files are read-only in the viewer.
+- Every undo step is a full copy of the buffer, so undo is shortened (and finally disabled, shown as `[no undo]`) for very large buffers.
+- There is no LSP support.
+- Files over `max_file_mb` cannot be edited, only viewed and searched.

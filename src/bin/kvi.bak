@@ -10,7 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+// use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::fmt::Write as FmtWrite;
 
@@ -54,7 +55,7 @@ impl Drop for Terminal { fn drop(&mut self) { self.restore(); } }
 
 fn terminal_size() -> (usize, usize) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 { (ws.ws_col as usize, ws.ws_row as usize) } else { (80, 24) }
+    if unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 { (ws.ws_col as usize, ws.ws_row as usize) } else { (87, 24) }
 }
 fn out(s: &str) { let mut o = io::stdout(); let _ = o.write_all(s.as_bytes()); let _ = o.flush(); }
 
@@ -185,6 +186,9 @@ fn read_key() -> io::Result<Key> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hl { Text, Comment, Str, Keyword, Type, Ident, Const }
 const BASE: &str = "\x1b[0m\x1b[48;5;234m\x1b[38;5;251m";
+const BAR_BG: &str = "\x1b[48;5;235m"; // faint bar: barely lighter than the 234 background
+const PAD: usize = 1;                   // left margin, like Vim's foldcolumn=1
+const UNDO_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 fn fg(h: Hl) -> &'static str {
     match h {
         Hl::Text => "\x1b[38;5;251m", Hl::Comment => "\x1b[38;5;243m", Hl::Str => "\x1b[38;5;71m", Hl::Keyword => "\x1b[38;5;139m",
@@ -350,7 +354,6 @@ fn fingerprint(path:&Path)->io::Result<Fingerprint> { read_stable(path).map(|(_,
 // U+F0000..U+F00FF (one per byte) and turned back into the original bytes when saving.
 // A file that already contains such characters is refused instead of risking silent changes.
 const RAW_BASE:u32=0xF0000;
-const MAX_OPEN_BYTES:u64=128*1024*1024;
 static FORCE_BINARY:AtomicBool=AtomicBool::new(false);
 fn raw_char(b:u8)->char{char::from_u32(RAW_BASE+b as u32).unwrap_or('\u{fffd}')}
 fn raw_byte(c:char)->Option<u8>{let u=c as u32;if (RAW_BASE..RAW_BASE+256).contains(&u){Some((u-RAW_BASE) as u8)}else{None}}
@@ -528,6 +531,35 @@ fn path_entry_exists(path:&Path)->bool{fs::symlink_metadata(path).is_ok()}
 fn timestamp_secs(path:&Path)->String{fs::metadata(path).and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs().to_string()).unwrap_or_else(||"unknown".into())}
 
 fn append_suffix(path:&Path,suffix:&str)->PathBuf { let mut value=path.as_os_str().to_os_string(); value.push(suffix); PathBuf::from(value) }
+// ---- Layout: soft wrap, text width and the faint right-hand bar ----
+fn cell_width(c: char, col: usize) -> usize { if c == '\t' { tabstop() - (col % tabstop()) } else { char_width(c) } }
+// Index of the first char of every screen row of `line` when wrapped at `tw` cells. Never empty.
+fn wrap_breaks(line: &[char], tw: usize) -> Vec<usize> {
+    let tw = tw.max(1);
+    let mut br = vec![0usize];
+    let mut col = 0usize;
+    for (i, &c) in line.iter().enumerate() {
+        if col >= tw { br.push(i); col = 0; }
+        let mut w = cell_width(c, col);
+        if c == '\t' { w = w.min(tw - col); }
+        else if col + w > tw && col > 0 { br.push(i); col = 0; w = cell_width(c, 0); }
+        col += w;
+    }
+    br
+}
+// Cells used by line[start..x] inside one screen row.
+fn row_col(line: &[char], start: usize, x: usize, tw: usize) -> usize {
+    let end = x.min(line.len());
+    if start >= end { return 0; }
+    let mut col = 0usize;
+    for &c in &line[start..end] {
+        let mut w = cell_width(c, col);
+        if c == '\t' { w = w.min(tw.saturating_sub(col)).max(1); }
+        col += w;
+    }
+    col
+}
+struct Layout { w: usize, h: usize, content: usize, maxw: usize, gutter: usize, tw: usize, wrap: bool }
 // ---- Settings helpers (tab width is global because display_col & co. are free functions) ----
 static TABSTOP: AtomicUsize = AtomicUsize::new(2);
 fn tabstop() -> usize { TABSTOP.load(Ordering::Relaxed).clamp(1, 16) }
@@ -691,21 +723,31 @@ fn decode_recovery(bytes:&[u8])->io::Result<Recovery> {
 }
 
 struct Buffer {
-    path:Option<PathBuf>, lines:Vec<Vec<char>>, x:usize,y:usize,row_off:usize,col_off:usize,
+    path:Option<PathBuf>, lines:Vec<Vec<char>>, x:usize,y:usize,row_off:usize,sub_off:usize,col_off:usize,
     dirty:bool,eol:Eol,final_nl:bool,readonly:bool,base:Option<Fingerprint>,
     undo:Vec<Snapshot>,redo:Vec<Snapshot>,yank:Vec<Vec<char>>,yank_linewise:bool,recovery:Option<PathBuf>,marks:std::collections::HashMap<char,(usize,usize)>,
-    lock:Option<PathBuf>,recovery_blocked:bool,recovery_base:Option<Fingerprint>,changes:u64,last_change:SystemTime,last_insert_snapshot:bool,want:usize,last_vx:usize,has_want:bool,syn:synhl::SynCache,raw:bool,
+    lock:Option<PathBuf>,recovery_blocked:bool,recovery_base:Option<Fingerprint>,changes:u64,last_change:SystemTime,last_insert_snapshot:bool,want:usize,last_vx:usize,has_want:bool,syn:synhl::SynCache,raw:bool,undo_off:bool,
 }
 impl Buffer {
-    fn empty(path:Option<PathBuf>)->Self { Self{path,lines:vec![vec![]],x:0,y:0,row_off:0,col_off:0,dirty:false,eol:Eol::Lf,final_nl:false,readonly:false,base:None,undo:vec![],redo:vec![],yank:vec![],yank_linewise:true,recovery:None,marks:std::collections::HashMap::new(),lock:None,recovery_blocked:false,recovery_base:None,changes:0,last_change:SystemTime::now(),last_insert_snapshot:false,want:0,last_vx:0,has_want:false,syn:synhl::SynCache::new(),raw:false} }
+    fn empty(path:Option<PathBuf>)->Self { Self{path,lines:vec![vec![]],x:0,y:0,row_off:0,sub_off:0,col_off:0,dirty:false,eol:Eol::Lf,final_nl:false,readonly:false,base:None,undo:vec![],redo:vec![],yank:vec![],yank_linewise:true,recovery:None,marks:std::collections::HashMap::new(),lock:None,recovery_blocked:false,recovery_base:None,changes:0,last_change:SystemTime::now(),last_insert_snapshot:false,want:0,last_vx:0,has_want:false,syn:synhl::SynCache::new(),raw:false,undo_off:false} }
     fn open(path:PathBuf)->io::Result<Self> {
         let path=normalize_path(&path);let mut b=Self::empty(Some(path.clone()));
-        if path.exists(){if let Ok(m)=fs::metadata(&path){if m.len()>MAX_OPEN_BYTES{return Err(io::Error::new(io::ErrorKind::InvalidData,format!("file is {} MB; KVI edits in memory and refuses files over {} MB",m.len()/1048576,MAX_OPEN_BYTES/1048576)));}}let (bytes,fp)=read_stable(&path)?;let d=split_content(&bytes,FORCE_BINARY.load(Ordering::Relaxed))?;b.lines=d.lines;b.eol=d.eol;b.final_nl=d.final_nl;b.raw=d.raw;b.base=Some(fp);b.readonly=fs::metadata(&path).map(|m|m.permissions().readonly()).unwrap_or(false);}
+        if path.exists(){if let Ok(m)=fs::metadata(&path){if m.len()>max_open_bytes(){return Err(io::Error::new(io::ErrorKind::InvalidData,format!("file is {} MB, above the editing limit of {} MB (max_file_mb in ~/.kvi/config); the read-only viewer opens it",m.len()/1048576,max_open_bytes()/1048576)));}}let (bytes,fp)=read_stable(&path)?;let d=split_content(&bytes,FORCE_BINARY.load(Ordering::Relaxed))?;drop(bytes);b.lines=d.lines;b.eol=d.eol;b.final_nl=d.final_nl;b.raw=d.raw;b.base=Some(fp);b.readonly=fs::metadata(&path).map(|m|m.permissions().readonly()).unwrap_or(false);}
         {let central=recovery_path(&path);let legacy=legacy_recovery_path(&path);b.recovery=Some(if !path_entry_exists(&central)&&path_entry_exists(&legacy){legacy}else{central});}
         Ok(b)
     }
     fn snapshot(&self)->Snapshot{Snapshot{lines:self.lines.clone(),final_newline:self.final_nl,x:self.x,y:self.y}}
-    fn push_undo(&mut self){self.undo.push(self.snapshot());let limit=if self.lines.iter().map(|l|l.len()).sum::<usize>()>1_000_000{10}else{UNDO_LIMIT};while self.undo.len()>limit{self.undo.remove(0);}self.redo.clear();}
+    fn push_undo(&mut self){
+        // Every snapshot is a full copy of the buffer, so the depth is bounded by a memory budget.
+        let chars:usize=self.lines.iter().map(|l|l.len()).sum();
+        let per=chars.saturating_mul(4).saturating_add(self.lines.len().saturating_mul(24)).saturating_add(64);
+        let depth=(UNDO_BUDGET_BYTES/per).min(UNDO_LIMIT);
+        if depth==0{self.undo.clear();self.redo.clear();self.undo_off=true;return;}
+        self.undo_off=false;
+        self.undo.push(self.snapshot());
+        while self.undo.len()>depth{self.undo.remove(0);}
+        self.redo.clear();
+    }
     fn changed(&mut self){self.dirty=true;self.changes=self.changes.saturating_add(1);self.last_change=SystemTime::now();}
     fn len(&self)->usize{self.lines.get(self.y).map(Vec::len).unwrap_or(0)}
     fn clamp(&mut self){if self.lines.is_empty(){self.lines.push(vec![]);}self.y=self.y.min(self.lines.len()-1);self.x=self.x.min(self.len());}
@@ -736,7 +778,7 @@ struct Editor {
     buffers:Vec<Buffer>,current:usize,mode:Mode,status:String,command:String,search:String,
     number:bool,overwrite:bool,pending:Option<char>,visual_anchor:Option<(usize,usize)>,
     history:Vec<String>,history_index:usize,last_change:Vec<Key>,recording:Vec<Key>,replaying:bool,running:bool,
-    force_quit:bool,show_search:bool,confirm:Option<String>,prev:Vec<String>,prev_size:(usize,usize),prev_cursor:(usize,usize),syntax:bool,expandtab:bool,ai_url:String,ai_model:String,ai_tokens:usize,ai_rx:Option<std::sync::mpsc::Receiver<Result<String,String>>>,ai_ctx:Option<(usize,usize,usize,u64)>,ai_suggestion:Option<String>,
+    force_quit:bool,show_search:bool,confirm:Option<String>,prev:Vec<String>,prev_size:(usize,usize),prev_cursor:(usize,usize),syntax:bool,expandtab:bool,ai_url:String,ai_model:String,ai_tokens:usize,ai_rx:Option<std::sync::mpsc::Receiver<Result<String,String>>>,ai_ctx:Option<(usize,usize,usize,u64)>,ai_suggestion:Option<String>,wrap:bool,bar:bool,columns:Option<usize>,
 }
 fn acquire_lock(path:&Path)->Option<PathBuf>{
     let lock=append_suffix(&recovery_path(path),".lock");
@@ -758,7 +800,7 @@ fn acquire_lock(path:&Path)->Option<PathBuf>{
 impl Editor {
     fn new(paths:Vec<PathBuf>,start_line:usize)->Self {
         let mut buffers=Vec::new();let mut load_error=None;if paths.is_empty(){buffers.push(Buffer::empty(None));}else{for p in paths{match Buffer::open(p.clone()){Ok(b)=>buffers.push(b),Err(err)=>{load_error=Some(format!("Cannot open {}: {err}; buffer left read-only",p.display()));let mut b=Buffer::empty(Some(normalize_path(&p)));b.readonly=true;buffers.push(b);}}}}
-        let mut e=Self{buffers,current:0,mode:Mode::Normal,status:String::new(),command:String::new(),search:String::new(),number:false,overwrite:false,pending:None,visual_anchor:None,history:Vec::new(),history_index:0,last_change:Vec::new(),recording:Vec::new(),replaying:false,running:true,force_quit:false,show_search:true,confirm:None,prev:Vec::new(),prev_size:(0,0),prev_cursor:(0,0),syntax:false,expandtab:true,ai_url:String::new(),ai_model:String::new(),ai_tokens:128,ai_rx:None,ai_ctx:None,ai_suggestion:None};
+        let mut e=Self{buffers,current:0,mode:Mode::Normal,status:String::new(),command:String::new(),search:String::new(),number:false,overwrite:false,pending:None,visual_anchor:None,history:Vec::new(),history_index:0,last_change:Vec::new(),recording:Vec::new(),replaying:false,running:true,force_quit:false,show_search:true,confirm:None,prev:Vec::new(),prev_size:(0,0),prev_cursor:(0,0),syntax:false,expandtab:true,ai_url:String::new(),ai_model:String::new(),ai_tokens:128,ai_rx:None,ai_ctx:None,ai_suggestion:None,wrap:true,bar:true,columns:None};
         let max_line=e.buf().lines.len().saturating_sub(1);e.buf_mut().y=start_line.saturating_sub(1).min(max_line);e.buf_mut().clamp();e.status=load_error.unwrap_or_else(||"KVI ready — :help for help".into());e
     }
     fn buf(&self)->&Buffer{&self.buffers[self.current]}
@@ -828,7 +870,7 @@ impl Editor {
         self.msg(if recovery_warning{format!("\"{}\" written; WARNING: changed recovery file preserved",target.display())}else if new_lock.is_none(){format!("\"{}\" written; WARNING: recovery lock unavailable",target.display())}else{format!("\"{}\" written; previous version kept in ~/.kvi/file_backups",target.display())});true
     }
     fn acquire_recovery_lock(&mut self){for b in &mut self.buffers{if b.recovery.is_some(){if let Some(path)=&b.path{b.lock=acquire_lock(path);if b.lock.is_none(){self.status=format!("Recovery autosave unavailable for {} (another editor or stale lock)",path.display());}}}}}
-    fn autosave(&mut self){for b in &mut self.buffers{let idle=b.last_change.elapsed().unwrap_or_default()>=AUTOSAVE_IDLE;if b.dirty&&(b.changes>=AUTOSAVE_EVERY||idle){if b.lock.is_some(){if let Err(e)=b.autosave(){self.status=format!("Recovery save failed: {e}");}}else if self.status.is_empty(){self.status="Warning: this buffer has no recovery lock; autosave disabled".into();}}}}
+    fn autosave(&mut self){for b in &mut self.buffers{let big=b.lines.len()>100_000;let idle=b.last_change.elapsed().unwrap_or_default()>=(if big{Duration::from_secs(15)}else{AUTOSAVE_IDLE});if b.dirty&&(b.changes>=(if big{100}else{AUTOSAVE_EVERY})||idle){if b.lock.is_some(){if let Err(e)=b.autosave(){self.status=format!("Recovery save failed: {e}");}}else if self.status.is_empty(){self.status="Warning: this buffer has no recovery lock; autosave disabled".into();}}}}
 
     // Reads and validates the recovery file of the current buffer.
     // Returns None silently when there is none; sets recovery_blocked + a message when it must be preserved untouched.
@@ -976,7 +1018,7 @@ impl Editor {
         for b in &mut self.buffers{b.syn.reset();}
     }
     fn settings_line(&self)->String{
-        format!("tabstop={} {} {} syntax={}",tabstop(),if self.expandtab{"expandtab"}else{"noexpandtab"},if self.number{"number"}else{"nonumber"},if self.syntax{"on"}else{"off"})
+        format!("tabstop={} {} {} {} {} columns={} syntax={}",tabstop(),if self.expandtab{"expandtab"}else{"noexpandtab"},if self.number{"number"}else{"nonumber"},if self.wrap{"wrap"}else{"nowrap"},if self.bar{"bar"}else{"nobar"},self.columns.map(|c|c.to_string()).unwrap_or_else(||"auto".to_string()),if self.syntax{"on"}else{"off"})
     }
     // :set  |  :set tabstop=N  expandtab  noexpandtab  number  nonumber  syntax  nosyntax   (session only; :saveconfig persists)
     fn set_cmd(&mut self,args:&[&str]){
@@ -996,6 +1038,14 @@ impl Editor {
                 ("nonumber"|"nonu",None)=>self.number=false,
                 ("syntax",None)=>{
                     if cfg!(feature="syntax"){self.set_syntax(true);}else{notes.push("this build has no syntax support".to_string());}
+                },
+                ("wrap",None)=>self.wrap=true,
+                ("nowrap",None)=>self.wrap=false,
+                ("bar",None)=>self.bar=true,
+                ("nobar",None)=>self.bar=false,
+                ("columns",Some(v))=>{
+                    if v=="auto"{self.columns=None;}
+                    else{match v.parse::<usize>(){Ok(n) if (20..=500).contains(&n)=>self.columns=Some(n),_=>notes.push(format!("columns must be auto or 20-500, got {v}")),}}
                 },
                 ("nosyntax",None)=>self.set_syntax(false),
                 _=>notes.push(format!("unknown option: {a}")),
@@ -1025,6 +1075,10 @@ impl Editor {
                 "expandtab"=>match parse_bool(v){Some(b)=>self.expandtab=b,None=>warn.push(format!("line {}: expandtab needs on/off",n+1))},
                 "number"=>match parse_bool(v){Some(b)=>self.number=b,None=>warn.push(format!("line {}: number needs on/off",n+1))},
                 "syntax"=>match parse_bool(v){Some(b)=>self.syntax=b&&cfg!(feature="syntax"),None=>warn.push(format!("line {}: syntax needs on/off",n+1))},
+                "wrap"=>match parse_bool(v){Some(b)=>self.wrap=b,None=>warn.push(format!("line {}: wrap needs on/off",n+1))},
+                "bar"=>match parse_bool(v){Some(b)=>self.bar=b,None=>warn.push(format!("line {}: bar needs on/off",n+1))},
+                "columns"=>if v.eq_ignore_ascii_case("auto"){self.columns=None;}else{match v.parse::<usize>(){Ok(x) if (20..=500).contains(&x)=>self.columns=Some(x),_=>warn.push(format!("line {}: columns must be auto or 20-500",n+1)),}},
+                "max_file_mb"=>match v.parse::<u64>(){Ok(x) if x>0=>{},_=>warn.push(format!("line {}: max_file_mb must be a positive number",n+1))},
                 "ai_url"=>self.ai_url=v.to_string(),
                 "ai_model"=>self.ai_model=v.to_string(),
                 "ai_tokens"=>match v.parse::<usize>(){Ok(x) if (1..=4096).contains(&x)=>self.ai_tokens=x,_=>warn.push(format!("line {}: ai_tokens must be 1-4096",n+1))},
@@ -1042,10 +1096,10 @@ impl Editor {
             Err(e) if e.kind()==io::ErrorKind::NotFound=>String::new(),
             Err(e)=>return Err(format!("cannot read the existing config (left untouched): {e}")),
         };
-        let wanted=[("tabstop",tabstop().to_string()),("expandtab",onoff(self.expandtab)),("number",onoff(self.number)),("syntax",onoff(self.syntax))];
-        let mut done=[false;4];
+        let wanted=[("tabstop",tabstop().to_string()),("expandtab",onoff(self.expandtab)),("number",onoff(self.number)),("wrap",onoff(self.wrap)),("bar",onoff(self.bar)),("columns",self.columns.map(|c|c.to_string()).unwrap_or_else(||"auto".to_string())),("syntax",onoff(self.syntax))];
+        let mut done=[false;7];
         let mut out=String::new();
-        if existing.is_empty(){out.push_str("# KVI configuration (written by :saveconfig)\n# tabstop=1..16  expandtab=on|off  number=on|off  syntax=on|off\n# ai_url=http://127.0.0.1:8080/v1/chat/completions  ai_model=NAME  ai_tokens=128\n");}
+        if existing.is_empty(){out.push_str("# KVI configuration (written by :saveconfig)\n# tabstop=1..16  expandtab=on|off  number=on|off  wrap=on|off  bar=on|off  columns=auto|20..500  syntax=on|off\n# max_file_mb=N (files above it open in the read-only viewer)\n# ai_url=http://127.0.0.1:8080/v1/chat/completions  ai_model=NAME  ai_tokens=128\n");}
         for line in existing.lines(){
             let t=line.trim_start();
             let mut handled=false;
@@ -1131,6 +1185,133 @@ impl Editor {
         if let Some(t)=self.ai_suggestion.take(){self.paste_text(&t);self.msg("AI: inserted (u undoes it)");}
     }
     fn ai_dismiss(&mut self){self.ai_suggestion=None;self.msg("");}
+    fn layout(&self)->Layout{
+        let (w,h)=terminal_size();
+        let content=h.saturating_sub(2).max(1);
+        let maxw=match self.columns{Some(c)=>c.min(w),None=>w}.max(4);
+        let digits=self.buffers[self.current].lines.len().to_string().len();
+        let nw=if self.number{digits+1}else{0};
+        let gutter=PAD+nw;
+        let tw=maxw.saturating_sub(gutter).max(1);
+        Layout{w,h,content,maxw,gutter,tw,wrap:self.wrap}
+    }
+    // Screen cell -> (line, char index), following the same wrapping the renderer uses.
+    fn screen_to_pos(&self,sx:usize,sy:usize)->Option<(usize,usize)>{
+        let lay=self.layout();
+        let b=self.buf();
+        let mut li=b.row_off;
+        let mut sg=b.sub_off;
+        let mut row=0usize;
+        loop{
+            if li>=b.lines.len()||row>lay.content{return None;}
+            let line=&b.lines[li];
+            let br=if lay.wrap{wrap_breaks(line,lay.tw)}else{vec![b.col_off]};
+            if sg<br.len(){
+                if row==sy{
+                    let start=br[sg];
+                    let end=if lay.wrap{br.get(sg+1).copied().unwrap_or(line.len())}else{line.len()};
+                    let target=sx.saturating_sub(lay.gutter);
+                    let mut col=0usize;
+                    let mut idx=start;
+                    while idx<end{
+                        let c=line[idx];
+                        let mut cw=cell_width(c,col);
+                        if c=='\t'{cw=cw.min(lay.tw.saturating_sub(col)).max(1);}
+                        if target<col+cw{break;}
+                        col+=cw;
+                        idx+=1;
+                    }
+                    if idx>=end&&end>start&&end<line.len(){idx=end-1;}
+                    return Some((li,idx.min(line.len())));
+                }
+                row+=1;
+                sg+=1;
+            }
+            if sg>=br.len(){li+=1;sg=0;}
+        }
+    }
+    // Read-only viewer for files above the editing limit: pread based, no size limit.
+    fn view_large(&mut self,path:&Path)->io::Result<()>{
+        let file=File::open(path)?;
+        let len=file.metadata()?.len();
+        let mut pg=Pager{file,len,top:0,left:0,hex:false};
+        let name=path.file_name().map(|n|n.to_string_lossy().to_string()).unwrap_or_default();
+        let mut pattern=String::new();
+        let mut message=format!("{name} is {} MB: read-only viewer (/ search, :N line, x hex, q quit). Raise max_file_mb in ~/.kvi/config to edit it.",len/1048576);
+        loop{
+            let (w,h)=terminal_size();
+            let size=(w,h);
+            let rows_n=h.saturating_sub(2).max(1);
+            let mut o=String::from("\x1b[?25l");
+            if pg.hex{
+                let rows=pg.hex_rows(pg.top,rows_n)?;
+                for r in 0..rows_n{
+                    let _=write!(o,"\x1b[{};1H{}\x1b[K",r+1,BASE);
+                    match rows.get(r){Some((off,bytes))=>o.push_str(&hex_row(*off,bytes,w)),None=>{o.push_str(fg(Hl::Comment));o.push('~');}}
+                }
+            }else{
+                let lines=pg.lines_from(pg.top,rows_n)?;
+                for r in 0..rows_n{
+                    let _=write!(o,"\x1b[{};1H{}\x1b[K",r+1,BASE);
+                    match lines.get(r){Some(l)=>o.push_str(&pager_text(l,pg.left,w)),None=>{o.push_str(fg(Hl::Comment));o.push('~');}}
+                }
+            }
+            let pct=if pg.len==0{100}else{(pg.top.saturating_mul(100)/pg.len) as usize};
+            let status=format!(" {} | offset {} / {} | {}% | {} viewer, read-only ",name,pg.top,pg.len,pct,if pg.hex{"hex"}else{"text"});
+            let mut sline:String=status.chars().take(w).collect();
+            let missing=w.saturating_sub(sline.chars().count());
+            for _ in 0..missing{sline.push(' ');}
+            let _=write!(o,"\x1b[{};1H{}\x1b[48;5;238m\x1b[38;5;251m{}{}",rows_n+1,BASE,sline,BASE);
+            let _=write!(o,"\x1b[{};1H{}\x1b[K{}",rows_n+2,BASE,truncate_middle(&message,w));
+            out(&o);
+            let key=loop{
+                match wait_for_input(300){
+                    Ok(true)=>break read_key()?,
+                    Ok(false)=>{if terminal_size()!=size{break Key::Ctrl('L');}},
+                    Err(e) if e.kind()==io::ErrorKind::Interrupted=>{},
+                    Err(e)=>return Err(e),
+                }
+            };
+            message.clear();
+            let page=rows_n.saturating_sub(1).max(1);
+            match key{
+                Key::Char('q')|Key::Escape|Key::Ctrl('C')|Key::Ctrl('Q')=>break,
+                Key::Char('j')|Key::Down|Key::Enter=>pg.scroll(1,true)?,
+                Key::Char('k')|Key::Up=>pg.scroll(1,false)?,
+                Key::Char(' ')|Key::PageDown|Key::Ctrl('F')=>pg.scroll(page,true)?,
+                Key::Char('b')|Key::PageUp|Key::Ctrl('B')=>pg.scroll(page,false)?,
+                Key::Char('d')|Key::Ctrl('D')=>pg.scroll((page/2).max(1),true)?,
+                Key::Char('u')|Key::Ctrl('U')=>pg.scroll((page/2).max(1),false)?,
+                Key::Char('g')|Key::Home=>pg.top=0,
+                Key::Char('G')|Key::End=>pg.goto_end(rows_n)?,
+                Key::Char('h')|Key::Left=>pg.left=pg.left.saturating_sub(8),
+                Key::Char('l')|Key::Right=>pg.left+=8,
+                Key::Char('x')=>pg.toggle_hex()?,
+                Key::Mouse{wheel,..}=>{if wheel!=0{pg.scroll(3,wheel>0)?;}},
+                Key::Char('/')=>{
+                    let p=self.prompt("/");
+                    if !p.is_empty(){pattern=p;}
+                    message=if pattern.is_empty(){"No previous search pattern".to_string()}else{pager_find(&mut pg,&pattern,true)};
+                },
+                Key::Char('n')=>{
+                    message=if pattern.is_empty(){"No previous search pattern".to_string()}else{pager_find(&mut pg,&pattern,false)};
+                },
+                Key::Char(':')=>{
+                    let c=self.prompt(":");
+                    let c=c.trim();
+                    if matches!(c,"q"|"q!"|"quit"){break;}
+                    if c.is_empty(){}
+                    else if let Some(n)=c.strip_prefix("0x").and_then(|v|u64::from_str_radix(v,16).ok()).or_else(||c.parse::<u64>().ok()){
+                        message=pg.goto_number(n);
+                    }else{
+                        message="viewer commands: :N (line number, or byte offset in hex view), :0xHEX, :q".to_string();
+                    }
+                },
+                _=>{}
+            }
+        }
+        Ok(())
+    }
     // Bracketed paste: literal text, ONE undo step, never interpreted as commands.
     fn paste_text(&mut self,text:&str){
         if text.is_empty()||matches!(self.mode,Mode::Visual|Mode::VisualLine|Mode::Command){return;}
@@ -1168,6 +1349,10 @@ impl Editor {
             "wq"|"x"=>{let n=command_arg(s,cmd);if self.save_file(n.as_deref(),false){self.quit(false);}},"wq!"|"x!"=>{let n=command_arg(s,cmd);if self.save_file(n.as_deref(),true){self.quit(false);}},
             "q"|"quit"=>self.quit(false),"q!"|"quit!"=>self.quit(true),
             "e"|"edit"=>{if let Some(n)=command_arg(s,cmd){self.open_buffer(PathBuf::from(n));}else{self.msg("Usage: :e FILE (opens a separate buffer; current changes are retained)");}},
+            "n"|"next"=>{if self.current+1<self.buffers.len(){let i=self.current+1;self.switch_buffer(i)}else{self.msg("No next file")}},
+            "N"|"Next"|"prev"|"previous"=>{if self.current>0{let i=self.current-1;self.switch_buffer(i)}else{self.msg("No previous file")}},
+            "first"|"rewind"=>self.switch_buffer(0),
+            "last"=>{let i=self.buffers.len()-1;self.switch_buffer(i)},
             "bn"|"bnext"=>{let i=(self.current+1)%self.buffers.len();self.switch_buffer(i)},"bp"|"bprev"=>{let i=(self.current+self.buffers.len()-1)%self.buffers.len();self.switch_buffer(i)},
             "buffer"=>if let Some(n)=it.next().and_then(|v|v.parse::<usize>().ok()){if n>0&&n<=self.buffers.len(){self.switch_buffer(n-1)}else{self.msg("Invalid buffer number")}},
             "ls"|"buffers"=>{let s=self.buffers.iter().enumerate().map(|(i,b)|format!("{}{} {}{}",if i==self.current{"%"}else{" "},i+1,if b.dirty{"+"}else{" "},b.path.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"[No Name]".into()))).collect::<Vec<_>>().join(" | ");self.msg(s);},
@@ -1191,7 +1376,7 @@ impl Editor {
         }
     }
     fn substitute(&mut self,s:&str){let (all,rest)=if let Some(v)=s.strip_prefix("%s/"){(true,v)}else if let Some(v)=s.strip_prefix("s/"){(false,v)}else{self.msg("Usage: :s/regex/replacement/g or :%s/regex/replacement/g");return;};let mut p=rest.splitn(3,'/');let pat=p.next().unwrap_or("");let rep=p.next().unwrap_or("");let flags=p.next().unwrap_or("");let re=match Regex::new(pat){Ok(r)=>r,Err(e)=>{self.msg(format!("Invalid regex: {e}"));return;}};let global=flags.contains('g');let start=if all{0}else{self.buf().y};let end=if all{self.buf().lines.len()}else{start+1};let mut updates=Vec::new();for y in start..end{let src:String=self.buf().lines[y].iter().collect();let replaced=if global{re.replace_all(&src,rep).into_owned()}else{re.replace(&src,rep).into_owned()};if replaced!=src{updates.push((y,replaced.chars().collect::<Vec<char>>()));}}if updates.is_empty(){self.msg("Pattern not found");return;}self.save_undo();let b=self.buf_mut();for(y,line)in updates{b.lines[y]=line;}b.changed();self.msg(if all{"Substitution complete (whole buffer)"}else{"Substitution complete (current line)"});}
-    fn open_buffer(&mut self,path:PathBuf){let path=normalize_path(&path);match Buffer::open(path.clone()){Ok(b)=>{if self.buffers.iter().any(|x|x.path.as_ref()==Some(&path)){let i=self.buffers.iter().position(|x|x.path.as_ref()==Some(&path)).unwrap();self.switch_buffer(i);}else{self.buffers.push(b);let idx=self.buffers.len()-1;if let Some(p)=self.buffers[idx].path.clone(){self.buffers[idx].lock=acquire_lock(&p);if self.buffers[idx].lock.is_none(){self.msg("Warning: recovery lock unavailable for this buffer");}}self.switch_buffer(idx);self.auto_recover();}},Err(e)=>self.msg(format!("Cannot open {}: {e}",path.display()))}}
+    fn open_buffer(&mut self,path:PathBuf){let path=normalize_path(&path);if is_too_big(&path){let r=self.view_large(&path);self.prev.clear();if let Err(e)=r{self.msg(format!("viewer: {e}"));}return;}match Buffer::open(path.clone()){Ok(b)=>{if self.buffers.iter().any(|x|x.path.as_ref()==Some(&path)){let i=self.buffers.iter().position(|x|x.path.as_ref()==Some(&path)).unwrap();self.switch_buffer(i);}else{self.buffers.push(b);let idx=self.buffers.len()-1;if let Some(p)=self.buffers[idx].path.clone(){self.buffers[idx].lock=acquire_lock(&p);if self.buffers[idx].lock.is_none(){self.msg("Warning: recovery lock unavailable for this buffer");}}self.switch_buffer(idx);self.auto_recover();}},Err(e)=>self.msg(format!("Cannot open {}: {e}",path.display()))}}
     fn switch_buffer(&mut self,i:usize){if i>=self.buffers.len(){return;}self.current=i;let dirty=if self.buf().dirty{" [modified; retained]"}else{""};let path=self.current_path();self.msg(format!("Buffer {}: {}{}",i+1,path,dirty));}
     fn quit(&mut self,force:bool){if !force&&self.buffers.iter().any(|b|b.dirty){self.msg("Unsaved buffers. Save them, or use :q! to discard explicitly");return;}if force&&self.buffers.iter().any(|b|b.dirty){self.msg("Discard unsaved buffer changes and exit? Their recovery data will be deleted. [y/N]");let answer=self.prompt("Confirm :q! (discards unsaved changes and their recovery data) [y/N]: ");if !answer.eq_ignore_ascii_case("y"){self.msg("Quit cancelled; buffers and recovery files preserved");return;}}self.force_quit=force;self.running=false;}
     
@@ -1265,7 +1450,12 @@ fn delete_range(
 
 
     fn delete_range_exclusive(&mut self,sy:usize,sx:usize,ey:usize,ex:usize){if sy>=self.buf().lines.len()||ey>=self.buf().lines.len()||(sy, sx)>=(ey,ex){return;}self.save_undo();let b=self.buf_mut();let mut yank=Vec::new();for y in sy..=ey{let l=&b.lines[y];let a=if y==sy{sx.min(l.len())}else{0};let z=if y==ey{ex.min(l.len())}else{l.len()};yank.push(l[a..z.max(a)].to_vec());}b.yank=yank;b.yank_linewise=false;if sy==ey{let end=ex.min(b.lines[sy].len());b.lines[sy].drain(sx..end);}else{let start=sx.min(b.lines[sy].len());b.lines[sy].truncate(start);let tail=b.lines[ey][ex.min(b.lines[ey].len())..].to_vec();b.lines[sy].extend(tail);b.lines.drain(sy+1..=ey);}b.y=sy;b.x=sx.min(b.lines[sy].len().saturating_sub(1));b.changed();}
-    fn delete_to_mouse(&mut self,x:usize,y:usize){let nw=if self.number{self.buf().lines.len().to_string().len()+2}else{0};let ty=self.buf().row_off+y;if ty<self.buf().lines.len(){let tx=screen_char_at(&self.buf().lines[ty],self.buf().col_off,x.saturating_sub(nw));let(y0,x0)=(self.buf().y,self.buf().x);self.delete_range(y0,x0,ty,tx);}}
+    fn delete_to_mouse(&mut self,x:usize,y:usize){
+        if let Some((ty,tx))=self.screen_to_pos(x,y){
+            let (y0,x0)=(self.buf().y,self.buf().x);
+            self.delete_range(y0,x0,ty,tx);
+        }
+    }
     fn operator_delete(&mut self,motion:char){let y=self.buf().y;let x=self.buf().x;match motion{'w'=>{let lines=&self.buf().lines;let mut clone_y=y;let mut clone_x=x;while clone_y<lines.len()&&clone_x<lines[clone_y].len()&&(lines[clone_y][clone_x].is_alphanumeric()||lines[clone_y][clone_x]=='_'){clone_x+=1;}while clone_y<lines.len(){while clone_x<lines[clone_y].len()&&!lines[clone_y][clone_x].is_alphanumeric()&&lines[clone_y][clone_x]!='_'{clone_x+=1;}if clone_x<lines[clone_y].len(){break;}clone_y+=1;clone_x=0;}if clone_y>=lines.len(){clone_y=lines.len()-1;clone_x=lines[clone_y].len();}self.delete_range_exclusive(y,x,clone_y,clone_x);},'0'=>{if x>0{self.save_undo_edit();let b=self.buf_mut();b.yank=vec![b.lines[y][..x].to_vec()];b.yank_linewise=false;b.lines[y].drain(..x);b.x=0;b.changed();}},'$'=>{self.save_undo();let b=self.buf_mut();b.yank=vec![b.lines[y][x..].to_vec()];b.yank_linewise=false;b.lines[y].truncate(x);b.x=b.x.min(b.len().saturating_sub(1));b.changed();},'G'=>{let end=self.buf().lines.len()-1;self.delete_lines(y,end)},'g'=>self.delete_lines(0,y),_=>self.msg("Unsupported d motion")}}
     fn visual_yank_delete(&mut self,delete:bool){let Some((ay,ax))=self.visual_anchor else{return;};let (cy,cx)=(self.buf().y,self.buf().x);let (sy,sx)=if (ay,ax)<=(cy,cx){(ay,ax)}else{(cy,cx)};let (ey,ex)=if (ay,ax)<=(cy,cx){(cy,cx)}else{(ay,ax)};if self.mode==Mode::VisualLine{let selected=self.buf().lines[sy..=ey].to_vec();self.buf_mut().yank=selected;self.buf_mut().yank_linewise=true;if delete{self.delete_lines(sy,ey);}}else{let mut selected=Vec::new();for y in sy..=ey{let l=&self.buf().lines[y];let a=if y==sy{sx}else{0};let z=if y==ey{(ex+1).min(l.len())}else{l.len()};selected.push(l[a.min(l.len())..z.max(a.min(l.len()))].to_vec());}self.buf_mut().yank=selected;self.buf_mut().yank_linewise=false;if delete{self.save_undo();let b=self.buf_mut();if sy==ey{let end=(ex+1).min(b.lines[sy].len());b.lines[sy].drain(sx..end);}else{b.lines[sy].truncate(sx);let tail=b.lines[ey][(ex+1).min(b.lines[ey].len())..].to_vec();b.lines[sy].extend(tail);b.lines.drain(sy+1..=ey);}b.y=sy;b.x=sx.min(b.lines[sy].len().saturating_sub(1));b.changed();}}self.mode=Mode::Normal;self.visual_anchor=None;self.msg(if delete{"Selection deleted"}else{"Selection yanked"});}
     fn handle_normal(&mut self,k:Key){if let Some(p)=self.pending.take(){match(p,k){('d',Key::Char('d'))=>{let y=self.buf().y;self.delete_lines(y,y)},('c',Key::Char('c'))=>self.change_line(),('c',Key::Char('w'))=>self.change_word(false),('c',Key::Char('$'))=>{self.operator_delete('$');self.enter_insert_grouped();},('c',Key::Char('i'))=>self.pending=Some('I'),('I',Key::Char('w'))=>self.change_word(true),('d',Key::Char('g'))=>self.pending=Some('G'),('G',Key::Char('g'))=>{let y=self.buf().y;self.delete_lines(0,y)},('y',Key::Char('y'))=>{let y=self.buf().y;let line=self.buf().lines[y].clone();self.buf_mut().yank=vec![line];self.buf_mut().yank_linewise=true;self.msg("Line yanked");},('d',Key::Char(m))=>self.operator_delete(m),('d',Key::Mouse{button,x,y,release,wheel})=>if !release&&wheel==0&&button&3==0{self.delete_to_mouse(x,y)},('g',Key::Char('g'))=>self.move_to(0,0),('r',Key::Char(c))=>{let (x,y)=(self.buf().x,self.buf().y);if x<self.buf().len(){self.save_undo();self.buf_mut().lines[y][x]=c;self.buf_mut().changed();}},('m',Key::Char(c))=>{let pos=(self.buf().y,self.buf().x);self.buf_mut().marks.insert(c,pos);self.msg(format!("Mark {c} set"));},('\'',Key::Char(c))=>if let Some(&(y,x))=self.buf().marks.get(&c){self.move_to(y,x)}else{self.msg("Unknown mark")},_=>self.msg("Unknown operator/motion")};return;}
@@ -1286,7 +1476,18 @@ fn delete_range(
             Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),Key::Escape=>{self.pending=None;},_=>{}
         }
     }
-    fn mouse(&mut self,button:u16,x:usize,y:usize,release:bool,wheel:i8){let(_,h)=terminal_size();let content=h.saturating_sub(2);if wheel!=0{let target=(self.buf().y as isize+wheel as isize).clamp(0,self.buf().lines.len().saturating_sub(1) as isize)as usize;let x=self.buf().x;self.move_to(target,x);return;}if !release&&button&3==0&&y<content{let nw=if self.number{self.buf().lines.len().to_string().len()+2}else{0};let yy=self.buf().row_off+y;if yy<self.buf().lines.len(){let line=&self.buf().lines[yy];let xx=screen_char_at(line,self.buf().col_off,x.saturating_sub(nw));self.move_to(yy,xx);}}}
+    fn mouse(&mut self,button:u16,x:usize,y:usize,release:bool,wheel:i8){
+        let content=self.layout().content;
+        if wheel!=0{
+            let target=(self.buf().y as isize+wheel as isize).clamp(0,self.buf().lines.len().saturating_sub(1) as isize) as usize;
+            let x=self.buf().x;
+            self.move_to(target,x);
+            return;
+        }
+        if !release&&button&3==0&&y<content{
+            if let Some((yy,xx))=self.screen_to_pos(x,y){self.move_to(yy,xx);}
+        }
+    }
     fn handle_insert(&mut self,k:Key){match k{Key::Escape=>{self.mode=Mode::Normal;let b=self.buf_mut();b.last_insert_snapshot=false;b.x=b.x.min(b.len().saturating_sub(1));b.clamp();self.msg("");},Key::Enter=>self.newline(),Key::Backspace=>self.backspace(),Key::Delete=>self.delete_char(),Key::Left=>self.move_left(),Key::Right=>{let b=self.buf_mut();if b.x<b.len(){b.x+=1;}},Key::Up=>self.vertical(-1),Key::Down=>self.vertical(1),Key::Home=>self.buf_mut().x=0,Key::End=>{let b=self.buf_mut();b.x=b.len();},Key::PageUp|Key::PageDown=>self.handle_normal(k),Key::Char('\t')=>self.insert_tab(),Key::Ctrl('S')=>{self.save_file(None,false);},Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),Key::Ctrl('V')=>self.insert_literal(),Key::Ctrl('N')=>self.ai_request(),Key::Ctrl('Y')=>self.ai_accept(),Key::Ctrl('E')=>self.ai_dismiss(),Key::Insert=>{self.overwrite=!self.overwrite;self.msg(if self.overwrite{"-- REPLACE --"}else{"-- INSERT --"});},Key::Char(c)if !c.is_control()=>{if self.overwrite&&self.buf().x<self.buf().len(){self.save_undo_edit();let b=self.buf_mut();b.lines[b.y][b.x]=c;b.x+=1;b.changed();}else{self.insert_char(c);}},_=>{}}}
     fn handle_key(&mut self,k:Key){match self.mode{Mode::Normal=>self.handle_normal(k),Mode::Insert=>self.handle_insert(k),Mode::Visual|Mode::VisualLine=>match k{Key::Escape=>{self.mode=Mode::Normal;self.visual_anchor=None;},Key::Up|Key::Char('k')=>self.vertical(-1),Key::Down|Key::Char('j')=>self.vertical(1),Key::Left|Key::Char('h')=>self.move_left(),Key::Right|Key::Char('l')=>self.move_right(),Key::Char('y')=>self.visual_yank_delete(false),Key::Char('d')|Key::Char('x')=>self.visual_yank_delete(true),Key::Char('p')=>{self.mode=Mode::Normal;self.paste(true);},Key::Char('P')=>{self.mode=Mode::Normal;self.paste(false);},Key::Mouse{button,x,y,release,wheel}=>self.mouse(button,x,y,release,wheel),_=>{}},Mode::Command=>{}}}
     fn input(&mut self,k:Key){
@@ -1303,19 +1504,75 @@ fn delete_range(
     fn repeat_last_change(&mut self){if self.last_change.is_empty(){self.msg("No previous change to repeat");return;}let seq=self.last_change.clone();self.replaying=true;for k in seq{self.handle_key(k);}self.replaying=false;}
     fn render_prompt(&self,prefix:&str){let(w,h)=terminal_size();let mut s=String::new();let _=write!(s,"\x1b[{};1H\x1b[2K{}{}\x1b[{};{}H",h,prefix,self.command,h,(prefix.chars().count()+self.command.chars().count()+1).min(w).max(1));out(&s);}
 
+
     fn render(&mut self){
-        let (w,h)=terminal_size();
-        let content=h.saturating_sub(2).max(1);
+        let lay=self.layout();
+        let (w,h)=(lay.w,lay.h);
+        let (content,maxw,gutter,tw,wrap)=(lay.content,lay.maxw,lay.gutter,lay.tw,lay.wrap);
         let number=self.number;
+        let bar=self.bar;
+        let nw=gutter-PAD;
         {
             let b=self.buf_mut();
-            let nw=if number{b.lines.len().to_string().len()+2}else{0};
-            let tw=w.saturating_sub(nw).max(1);
-            if b.y<b.row_off{b.row_off=b.y;}
-            if b.y>=b.row_off+content{b.row_off=b.y-content+1;}
-            if b.x<b.col_off{b.col_off=b.x;}
-            let line=&b.lines[b.y];
-            let cx=display_col(line,b.x);let mut oc=display_col(line,b.col_off);while b.col_off<b.x&&cx.saturating_sub(oc)>=tw{let ch=line[b.col_off];oc+=if ch=='\t'{tabstop()-(oc%tabstop())}else{char_width(ch)};b.col_off+=1;}
+            if b.row_off>=b.lines.len(){b.row_off=b.lines.len()-1;}
+            if b.y>=b.lines.len(){b.y=b.lines.len()-1;}
+            if wrap{
+                b.col_off=0;
+                let hrow=wrap_breaks(&b.lines[b.row_off],tw).len();
+                if b.sub_off>=hrow{b.sub_off=hrow-1;}
+                let y=b.y;
+                let brc=wrap_breaks(&b.lines[y],tw);
+                let cs=brc.partition_point(|&s|s<=b.x.min(b.lines[y].len())).saturating_sub(1);
+                if y<b.row_off||(y==b.row_off&&cs<b.sub_off){
+                    b.row_off=y;b.sub_off=cs;
+                }else{
+                    let mut below=y-b.row_off>=content;
+                    if !below{
+                        let mut rows=0usize;
+                        let mut li=b.row_off;
+                        while li<y{
+                            let hh=wrap_breaks(&b.lines[li],tw).len();
+                            rows+=if li==b.row_off{hh-b.sub_off}else{hh};
+                            li+=1;
+                        }
+                        rows+=if y==b.row_off{cs+1-b.sub_off}else{cs+1};
+                        below=rows>content;
+                    }
+                    if below{
+                        // scroll so that the cursor's screen row becomes the last one
+                        let mut remaining=content;
+                        if cs+1>=remaining{
+                            b.row_off=y;b.sub_off=cs+1-remaining;
+                        }else{
+                            remaining-=cs+1;
+                            let mut li=y;
+                            loop{
+                                if li==0{b.row_off=0;b.sub_off=0;break;}
+                                li-=1;
+                                let hh=wrap_breaks(&b.lines[li],tw).len();
+                                if hh>=remaining{b.row_off=li;b.sub_off=hh-remaining;break;}
+                                remaining-=hh;
+                            }
+                        }
+                    }
+                }
+            }else{
+                b.sub_off=0;
+                if b.y<b.row_off{b.row_off=b.y;}
+                if b.y>=b.row_off+content{b.row_off=b.y-content+1;}
+                if b.x<b.col_off{b.col_off=b.x;}
+                let line=&b.lines[b.y];
+                if row_col(line,b.col_off,b.x,usize::MAX)>=tw{
+                    let mut acc=0usize;
+                    let mut s=b.x;
+                    while s>0{
+                        let cwid=cell_width(line[s-1],0).max(1);
+                        if acc+cwid>tw.saturating_sub(1){break;}
+                        acc+=cwid;s-=1;
+                    }
+                    b.col_off=s;
+                }
+            }
         }
         if self.syntax{
             let b=self.buf_mut();
@@ -1323,7 +1580,6 @@ fn delete_range(
             let path=b.path.clone();
             b.syn.update(path.as_deref(),&b.lines,end);
         }
-        let nw=if number{self.buffers[self.current].lines.len().to_string().len()+2}else{0};
         let search_re=if self.show_search&&!self.search.is_empty(){Regex::new(&self.search).ok()}else{None};
         let mode=self.mode;
         let b=&self.buffers[self.current];
@@ -1331,40 +1587,59 @@ fn delete_range(
             let cur=(b.y,b.x);
             if (ay,ax)<=cur{((ay,ax),cur)}else{(cur,(ay,ax))}
         });
-        let avail=w.saturating_sub(nw);
-        // Build the whole screen as one string per row; only changed rows are sent.
+        // One string per screen row; only rows that changed are sent to the terminal.
+        let seg_starts=|line:&[char]|->Vec<usize>{if wrap{wrap_breaks(line,tw)}else{vec![b.col_off]}};
         let mut rows:Vec<String>=Vec::with_capacity(h);
-        for row in 0..content{
-            let iy=b.row_off+row;
+        let mut li=b.row_off;
+        let mut sg=b.sub_off;
+        let mut br:Vec<usize>=if li<b.lines.len(){seg_starts(&b.lines[li][..])}else{Vec::new()};
+        let mut marks:Vec<bool>=Vec::new();
+        let mut marks_for=usize::MAX;
+        for _row in 0..content{
             let mut r=String::with_capacity(w+32);
             r.push_str(BASE);
             r.push_str("\x1b[K");
-            if iy<b.lines.len(){
-                if number{let _=write!(r,"\x1b[38;5;243m{:>width$} {}",iy+1,fg(Hl::Text),width=nw.saturating_sub(1));}
-                let line=&b.lines[iy];
-                let mut marks:Vec<bool>=Vec::new();
-                if let Some(re)=&search_re{
-                    marks=vec![false;line.len()];
-                    let text:String=line.iter().collect();
-                    for m in re.find_iter(&text){
-                        let a=text[..m.start()].chars().count();
-                        let z=text[..m.end()].chars().count();
-                        for q in a..z.min(marks.len()){marks[q]=true;}
+            let mut used=0usize;
+            if li>=b.lines.len(){
+                r.push(' ');
+                r.push_str(fg(Hl::Comment));
+                r.push('~');
+            }else{
+                let line=&b.lines[li];
+                r.push(' '); // left margin (Vim: foldcolumn=1)
+                if number{
+                    if sg==0{let _=write!(r,"\x1b[38;5;243m{:>width$} {}",li+1,fg(Hl::Text),width=nw.saturating_sub(1));}
+                    else{for _ in 0..nw{r.push(' ');}}
+                }
+                if marks_for!=li{
+                    marks_for=li;
+                    marks.clear();
+                    if let Some(re)=&search_re{
+                        marks=vec![false;line.len()];
+                        let text:String=line.iter().collect();
+                        for m in re.find_iter(&text){
+                            let a=text[..m.start()].chars().count();
+                            let z=text[..m.end()].chars().count();
+                            for q in a..z.min(marks.len()){marks[q]=true;}
+                        }
                     }
                 }
-                let classes:Option<&[Hl]>=if self.syntax{b.syn.line(iy)}else{None};
+                let classes:Option<&[Hl]>=if self.syntax{b.syn.line(li)}else{None};
+                let start=br[sg.min(br.len()-1)];
+                let end=if wrap{br.get(sg+1).copied().unwrap_or(line.len())}else{line.len()};
                 let mut cur=Hl::Text;
-                let mut screen_col=0usize;
-                let mut absolute_col=display_col(line,b.col_off);
-                for (idx,c) in line.iter().enumerate().skip(b.col_off){
-                    let cw=if *c=='\t'{tabstop()-(absolute_col%tabstop())}else{char_width(*c)};
-                    if screen_col+cw>avail{break;}
+                let mut col=0usize;
+                for idx in start..end{
+                    let c=line[idx];
+                    let mut cw=cell_width(c,col);
+                    if c=='\t'{cw=cw.min(tw.saturating_sub(col)).max(1);}
+                    if !wrap&&col+cw>tw{break;}
                     let selected=if let Some((a,z))=bounds{
-                        if mode==Mode::VisualLine{iy>=a.0&&iy<=z.0}
-                        else if iy<a.0||iy>z.0{false}
+                        if mode==Mode::VisualLine{li>=a.0&&li<=z.0}
+                        else if li<a.0||li>z.0{false}
                         else if a.0==z.0{idx>=a.1&&idx<=z.1}
-                        else if iy==a.0{idx>=a.1}
-                        else if iy==z.0{idx<=z.1}
+                        else if li==a.0{idx>=a.1}
+                        else if li==z.0{idx<=z.1}
                         else{true}
                     }else{false};
                     let hit=marks.get(idx).copied().unwrap_or(false);
@@ -1374,20 +1649,33 @@ fn delete_range(
                         let k=classes.and_then(|cl|cl.get(idx)).copied().unwrap_or(Hl::Text);
                         if k!=cur{r.push_str(fg(k));cur=k;}
                     }
-                    if *c=='\t'{for _ in 0..cw{r.push(' ');}}
-                    else if let Some(s)=display_repr(*c){if !selected&&!hit{r.push_str(fg(Hl::Const));cur=Hl::Const;}r.push_str(&s);}
-                    else{r.push(*c);}
+                    if c=='\t'{for _ in 0..cw{r.push(' ');}}
+                    else if let Some(s)=display_repr(c){
+                        if !selected&&!hit{r.push_str(fg(Hl::Const));cur=Hl::Const;}
+                        r.push_str(&s);
+                    }
+                    else{r.push(c);}
                     if selected||hit{r.push_str(BASE);cur=Hl::Text;}
-                    screen_col+=cw;
-                    absolute_col+=cw;
+                    col+=cw;
                 }
-            }else{
-                r.push_str("\x1b[38;5;243m~");
+                used=col;
+            }
+            // Faint bar in the last column (Vim: colorcolumn). Text that reaches that column hides it,
+            // so a row without the bar means "this line goes on".
+            if bar&&used<tw{
+                let _=write!(r,"\x1b[{}G{} {}",maxw,BAR_BG,BASE);
             }
             rows.push(r);
+            if li<b.lines.len(){
+                sg+=1;
+                if sg>=br.len(){
+                    li+=1;sg=0;
+                    br=if li<b.lines.len(){seg_starts(&b.lines[li][..])}else{Vec::new()};
+                }
+            }
         }
         let mode_name=match mode{Mode::Normal=>"NORMAL",Mode::Insert=>if self.overwrite{"REPLACE"}else{"INSERT"},Mode::Command=>"COMMAND",Mode::Visual=>"VISUAL",Mode::VisualLine=>"V-LINE"};
-        let status=format!(" {}{}{} | {} | {}:{} | buf {}/{} | kvi {} ",self.current_path(),if b.dirty{" [+]"}else{""},if b.raw{" [binary]"}else{""},mode_name,b.y+1,b.x+1,self.current+1,self.buffers.len(),VERSION);
+        let status=format!(" {}{}{}{} | {} | {}:{} | buf {}/{} | kvi {} ",self.current_path(),if b.dirty{" [+]"}else{""},if b.raw{" [binary]"}else{""},if b.undo_off{" [no undo]"}else{""},mode_name,b.y+1,b.x+1,self.current+1,self.buffers.len(),VERSION);
         let mut sline:String=status.chars().take(w).collect();
         let pad=w.saturating_sub(sline.chars().count());
         for _ in 0..pad{sline.push(' ');}
@@ -1401,10 +1689,31 @@ fn delete_range(
         r.push_str("\x1b[K");
         r.push_str(&truncate_middle(message,w));
         rows.push(r);
-        let row=b.y.saturating_sub(b.row_off)+1;
-        let col=nw+display_col(&b.lines[b.y],b.x).saturating_sub(display_col(&b.lines[b.y],b.col_off))+1;
-        let cursor=(row.min(content),col.min(w).max(1));
-        // Differential update: nothing is sent for rows that did not change.
+        // cursor position
+        let y=b.y.min(b.lines.len()-1);
+        let crow;
+        let ccol;
+        {
+            let line=&b.lines[y];
+            if wrap{
+                let brc=wrap_breaks(line,tw);
+                let cs=brc.partition_point(|&s|s<=b.x.min(line.len())).saturating_sub(1);
+                let mut rr=0usize;
+                let mut l2=b.row_off;
+                while l2<y{
+                    let hh=wrap_breaks(&b.lines[l2],tw).len();
+                    rr+=if l2==b.row_off{hh.saturating_sub(b.sub_off)}else{hh};
+                    l2+=1;
+                }
+                rr+=if y==b.row_off{cs.saturating_sub(b.sub_off)}else{cs};
+                crow=rr;
+                ccol=row_col(line,brc[cs],b.x,tw);
+            }else{
+                crow=y.saturating_sub(b.row_off);
+                ccol=row_col(line,b.col_off,b.x,usize::MAX);
+            }
+        }
+        let cursor=((crow+1).min(content),(gutter+ccol+1).min(maxw).max(1));
         let size=(w,h);
         let resized=self.prev_size!=size;
         let stale=resized||self.prev.len()!=rows.len();
@@ -1430,11 +1739,237 @@ fn delete_range(
 }
 
 
-fn print_help(){println!("kvi {VERSION}\n\nUsage: kvi [-b|--binary] [--syntax] [+LINE] [FILE ...]\n\nNormal: h j k l/arrows, w b, 0 ^ $, gg G, i a A I o O, x dd dw d0 d$ dgg dG, cw cc ciw c$, yy p P, v V y d, u Ctrl-R ., / ? n N * #, m' marks, H M L, : commands.\nInsert: Esc, arrows, Home End PageUp PageDown, Backspace Delete Insert(overwrite), Ctrl-S. Bracketed paste is inserted literally as one undo step.\nCommands: :w [FILE], :w! [FILE], :q, :q!, :wq, :e FILE, :bn, :bp, :buffer N, :ls, :set [tabstop=N] [expandtab|noexpandtab] [number|nonumber] [syntax|nosyntax], :saveconfig, :syntax on|off|info, :s/regex/replacement/g, :%s/regex/replacement/g, :noh, :syntax on|off, :recover, :recover-as FILE, :recover-discard, :help.\n\nFiles: recovery data, backups and metadata live in ~/.kvi/file_backups/ (override the root with KVI_HOME). Nothing is left next to your files except short-lived atomic-write temporaries (.NAME.kvi-tmp-*).\nRecovery: when KVI opens a file and finds unsaved recovery data that matches the file on disk, it loads it into the buffer (marked modified, original untouched; u returns to the on-disk text). If the file changed since, nothing is loaded and the data is kept: use :recover. :q! deletes the recovery data of the buffers you explicitly discard.\nBackups: the previous version of a file is kept in ~/.kvi/file_backups/backups/ before each overwrite (newest 20 kept, older ones only pruned after 7 days).\nSafety: atomic writes, external-change checks, UTF-8 validation, binary-file refusal, consistent LF or CRLF and final-newline preservation; mixed line endings are refused.\nConfig: ~/.kvi/config (or $KVI_HOME/config), key=value lines: tabstop (default 2), expandtab (default on), number, syntax, ai_url, ai_model, ai_tokens. :set changes apply to the session; :saveconfig writes the :set options there and keeps your comments. Makefile and *.go always get real tabs.\nBinary files: files with NUL bytes, invalid UTF-8 or mixed line endings open byte-exact (shown as [binary]; ^@ ^M and <ff> notation) and are written back identically. -b forces this for every file. Insert mode: Ctrl-V inserts the next key literally, Ctrl-V xHH a byte, Ctrl-V uHHHH a code point. Files over 128 MB are refused.\nAI completion: set ai_url (plain http, OpenAI-compatible chat endpoint) in the config; Insert mode Ctrl-N asks, Ctrl-Y accepts, Ctrl-E dismisses. An API key, if the server needs one, goes in the KVI_AI_KEY environment variable.\nSyntax highlighting (--syntax, :syntax on, or syntax=on in the config) needs a build with --features syntax.");}
+fn print_help(){println!("kvi {VERSION}\n\nUsage: kvi [-b|--binary] [--syntax] [+LINE] [FILE ...]\n\nNormal: h j k l/arrows, w b, 0 ^ $, gg G, i a A I o O, x dd dw d0 d$ dgg dG, cw cc ciw c$, yy p P, v V y d, u Ctrl-R ., / ? n N * #, m' marks, H M L, : commands.\nInsert: Esc, arrows, Home End PageUp PageDown, Backspace Delete Insert(overwrite), Ctrl-S. Bracketed paste is inserted literally as one undo step.\nCommands: :w [FILE], :w! [FILE], :q, :q!, :wq, :e FILE, :n, :N, :first, :last, :bn, :bp, :buffer N, :ls, :set [tabstop=N] [expandtab|noexpandtab] [number|nonumber] [wrap|nowrap] [bar|nobar] [columns=auto|N] [syntax|nosyntax], :saveconfig, :syntax on|off|info, :s/regex/replacement/g, :%s/regex/replacement/g, :noh, :syntax on|off, :recover, :recover-as FILE, :recover-discard, :help.\n\nFiles: recovery data, backups and metadata live in ~/.kvi/file_backups/ (override the root with KVI_HOME). Nothing is left next to your files except short-lived atomic-write temporaries (.NAME.kvi-tmp-*).\nRecovery: when KVI opens a file and finds unsaved recovery data that matches the file on disk, it loads it into the buffer (marked modified, original untouched; u returns to the on-disk text). If the file changed since, nothing is loaded and the data is kept: use :recover. :q! deletes the recovery data of the buffers you explicitly discard.\nBackups: the previous version of a file is kept in ~/.kvi/file_backups/backups/ before each overwrite (newest 20 kept, older ones only pruned after 7 days).\nSafety: atomic writes, external-change checks, UTF-8 validation, binary-file refusal, consistent LF or CRLF and final-newline preservation; mixed line endings are refused.\nConfig: ~/.kvi/config (or $KVI_HOME/config), key=value lines: tabstop (default 2), expandtab (default on), number, wrap (on), bar (on), columns (auto), max_file_mb, syntax, ai_url, ai_model, ai_tokens. :set changes apply to the session; :saveconfig writes the :set options there and keeps your comments. Makefile and *.go always get real tabs.\nLayout: long lines wrap at the terminal width (columns=auto; 87 when the width cannot be detected, or columns=N), with a 1-column left margin and a faint bar in the last column. Text that reaches that column hides the bar, so a row without the bar means the line ended there.\nLarge files: above the editing limit (RAM based, 32-256 MB; override with max_file_mb or KVI_MAX_FILE_MB) files open in a read-only viewer with no size limit: j k Space b d u g G h l, / search then n, :N line, x hex view, q quit.\nSeveral files: kvi a.txt b.txt, then :n next, :N previous, :ls list.\nBinary files: files with NUL bytes, invalid UTF-8 or mixed line endings open byte-exact (shown as [binary]; ^@ ^M and <ff> notation) and are written back identically. -b forces this for every file. Insert mode: Ctrl-V inserts the next key literally, Ctrl-V xHH a byte, Ctrl-V uHHHH a code point. Files over 128 MB are refused.\nAI completion: set ai_url (plain http, OpenAI-compatible chat endpoint) in the config; Insert mode Ctrl-N asks, Ctrl-Y accepts, Ctrl-E dismisses. An API key, if the server needs one, goes in the KVI_AI_KEY environment variable.\nSyntax highlighting (--syntax, :syntax on, or syntax=on in the config) needs a build with --features syntax.");}
 fn parse_args()->(Vec<PathBuf>,usize,bool){let mut files=Vec::new();let mut line=1;let mut syntax=false;for a in env::args().skip(1){if a=="--help"||a=="-h"{print_help();process::exit(0);}if a=="--version"||a=="-V"{println!("kvi {VERSION}");process::exit(0);}if a=="-b"||a=="--binary"{FORCE_BINARY.store(true,Ordering::Relaxed);continue;}if a=="--syntax"{syntax=true;continue;}if let Some(n)=a.strip_prefix('+'){if let Ok(v)=n.parse::<usize>(){line=v.max(1);continue;}}if a.starts_with('-'){eprintln!("kvi: unknown option: {a}");process::exit(2);}files.push(PathBuf::from(a));}(files,line,syntax)}
+// ---- Editing limit (RAM based) and the unlimited read-only viewer --------------------
+// The editor keeps the whole file in memory as chars and every undo step / recovery snapshot is a full copy,
+// so editing is bounded by RAM. Bigger files open in the viewer instead of being refused.
+static MAX_OPEN_MB: AtomicU64 = AtomicU64::new(0);
+fn mem_available_mb() -> Option<u64> {
+    let s = fs::read_to_string("/proc/meminfo").ok()?;
+    for l in s.lines() {
+        if let Some(r) = l.strip_prefix("MemAvailable:") {
+            let kb: u64 = r.trim().trim_end_matches("kB").trim().parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+fn config_lookup(key: &str) -> Option<String> {
+    let text = fs::read_to_string(config_path()?).ok()?;
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') { continue; }
+        if let Some((k, v)) = line.split_once('=') { if k.trim() == key { found = Some(v.trim().to_string()); } }
+    }
+    found
+}
+fn max_open_bytes() -> u64 {
+    let cached = MAX_OPEN_MB.load(Ordering::Relaxed);
+    if cached != 0 { return cached * 1048576; }
+    let from_env = env::var("KVI_MAX_FILE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let from_cfg = config_lookup("max_file_mb").and_then(|v| v.parse::<u64>().ok());
+    let auto = mem_available_mb().map(|m| (m / 24).clamp(32, 256)).unwrap_or(128);
+    let mb = from_env.or(from_cfg).filter(|m| *m > 0).unwrap_or(auto);
+    MAX_OPEN_MB.store(mb, Ordering::Relaxed);
+    mb * 1048576
+}
+fn is_too_big(p: &Path) -> bool { fs::metadata(p).map(|m| m.is_file() && m.len() > max_open_bytes()).unwrap_or(false) }
+
+const PAGER_CHUNK: usize = 64 * 1024;
+const PAGER_LINE_CAP: usize = 32 * 1024;
+struct Pager { file: File, len: u64, top: u64, left: usize, hex: bool }
+impl Pager {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        loop { match self.file.read_at(buf, off) { Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, r => return r } }
+    }
+    fn next_line_start(&self, mut off: u64) -> io::Result<u64> {
+        let mut buf = vec![0u8; PAGER_CHUNK];
+        while off < self.len {
+            let n = self.read_at(off, &mut buf)?;
+            if n == 0 { break; }
+            if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') { return Ok(off + i as u64 + 1); }
+            off += n as u64;
+        }
+        Ok(self.len)
+    }
+    // Offset of the last '\n' strictly before `end`.
+    fn rfind_newline_before(&self, end: u64) -> io::Result<Option<u64>> {
+        let mut buf = vec![0u8; PAGER_CHUNK];
+        let mut end = end.min(self.len);
+        while end > 0 {
+            let start = end.saturating_sub(PAGER_CHUNK as u64);
+            let want = (end - start) as usize;
+            let mut got = 0usize;
+            while got < want {
+                let n = self.read_at(start + got as u64, &mut buf[got..want])?;
+                if n == 0 { break; }
+                got += n;
+            }
+            if let Some(i) = buf[..got].iter().rposition(|&b| b == b'\n') { return Ok(Some(start + i as u64)); }
+            end = start;
+        }
+        Ok(None)
+    }
+    fn line_start_containing(&self, pos: u64) -> io::Result<u64> { Ok(match self.rfind_newline_before(pos)? { Some(i) => i + 1, None => 0 }) }
+    fn prev_line_start(&self, off: u64) -> io::Result<u64> { if off == 0 { Ok(0) } else { self.line_start_containing(off - 1) } }
+    fn last_line_start(&self) -> io::Result<u64> {
+        if self.len == 0 { return Ok(0); }
+        let mut last = [0u8; 1];
+        self.read_at(self.len - 1, &mut last)?;
+        if last[0] == b'\n' { self.line_start_containing(self.len - 1) } else { self.line_start_containing(self.len) }
+    }
+    fn lines_from(&self, from: u64, count: usize) -> io::Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut off = from;
+        let mut buf = vec![0u8; PAGER_CHUNK];
+        'scan: while off < self.len && out.len() < count {
+            let n = self.read_at(off, &mut buf)?;
+            if n == 0 { break; }
+            for &b in &buf[..n] {
+                if b == b'\n' { out.push(std::mem::take(&mut cur)); if out.len() >= count { break 'scan; } }
+                else if cur.len() < PAGER_LINE_CAP { cur.push(b); }
+            }
+            off += n as u64;
+        }
+        if out.len() < count && !cur.is_empty() { out.push(cur); }
+        Ok(out)
+    }
+    fn hex_rows(&self, from: u64, count: usize) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        let mut buf = vec![0u8; count * 16];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = self.read_at(from + got as u64, &mut buf[got..])?;
+            if n == 0 { break; }
+            got += n;
+        }
+        Ok(buf[..got].chunks(16).enumerate().map(|(i, c)| (from + (i * 16) as u64, c.to_vec())).collect())
+    }
+    fn max_top_hex(&self) -> u64 { (self.len.saturating_sub(1) / 16) * 16 }
+    fn step(&self, top: u64, down: bool) -> io::Result<u64> {
+        if self.hex { return Ok(if down { (top + 16).min(self.max_top_hex()) } else { top.saturating_sub(16) }); }
+        if down { let n = self.next_line_start(top)?; Ok(if n >= self.len { top } else { n }) } else { self.prev_line_start(top) }
+    }
+    fn scroll(&mut self, count: usize, down: bool) -> io::Result<()> {
+        for _ in 0..count { let t = self.step(self.top, down)?; if t == self.top { break; } self.top = t; }
+        Ok(())
+    }
+    fn goto_end(&mut self, rows: usize) -> io::Result<()> {
+        if self.hex { self.top = self.max_top_hex().saturating_sub((rows.saturating_sub(1) * 16) as u64); }
+        else {
+            let mut t = self.last_line_start()?;
+            for _ in 1..rows { if t == 0 { break; } t = self.prev_line_start(t)?; }
+            self.top = t;
+        }
+        Ok(())
+    }
+    fn toggle_hex(&mut self) -> io::Result<()> {
+        if self.hex { self.hex = false; self.top = self.line_start_containing(self.top)?; }
+        else { self.hex = true; self.top -= self.top % 16; }
+        Ok(())
+    }
+    // 1-based line number -> byte offset of its start (scans the file; any key interrupts).
+    fn offset_of_line(&self, line: u64) -> io::Result<Option<u64>> {
+        if line <= 1 { return Ok(Some(0)); }
+        let mut need = line - 1;
+        let mut off = 0u64;
+        let mut buf = vec![0u8; 1 << 20];
+        while off < self.len {
+            if wait_for_input(0).unwrap_or(false) { let _ = read_key(); return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")); }
+            let n = self.read_at(off, &mut buf)?;
+            if n == 0 { break; }
+            for (i, &b) in buf[..n].iter().enumerate() {
+                if b == b'\n' {
+                    need -= 1;
+                    if need == 0 { let pos = off + i as u64 + 1; return Ok(if pos < self.len { Some(pos) } else { None }); }
+                }
+            }
+            off += n as u64;
+        }
+        Ok(None)
+    }
+    fn goto_number(&mut self, n: u64) -> String {
+        if self.hex { self.top = (n.min(self.len.saturating_sub(1)) / 16) * 16; return String::new(); }
+        match self.offset_of_line(n) {
+            Ok(Some(o)) => { self.top = o; String::new() }
+            Ok(None) => format!("Line {n} is past the end of the file"),
+            Err(e) => if e.kind() == io::ErrorKind::Interrupted { "Interrupted".to_string() } else { format!("read error: {e}") },
+        }
+    }
+    // Forward regex search over raw bytes in line-aligned 1 MiB chunks; any key interrupts.
+    fn search_forward(&self, re: &regex::bytes::Regex, from: u64) -> io::Result<Option<u64>> {
+        let mut off = from;
+        let mut buf = vec![0u8; 1 << 20];
+        while off < self.len {
+            if wait_for_input(0).unwrap_or(false) { let _ = read_key(); return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")); }
+            let mut got = 0usize;
+            while got < buf.len() {
+                let n = self.read_at(off + got as u64, &mut buf[got..])?;
+                if n == 0 { break; }
+                got += n;
+            }
+            if got == 0 { break; }
+            let mut end = got;
+            if off + (got as u64) < self.len { if let Some(i) = buf[..got].iter().rposition(|&b| b == b'\n') { end = i + 1; } }
+            if let Some(m) = re.find(&buf[..end]) { return Ok(Some(off + m.start() as u64)); }
+            off += end as u64;
+        }
+        Ok(None)
+    }
+}
+fn pager_find(pg: &mut Pager, pattern: &str, include_current: bool) -> String {
+    let re = match regex::bytes::Regex::new(&format!("(?m){pattern}")) { Ok(r) => r, Err(e) => return format!("Bad pattern: {e}") };
+    let from = if include_current { pg.top } else if pg.hex { pg.top + 16 } else { match pg.next_line_start(pg.top) { Ok(v) => v, Err(e) => return format!("read error: {e}") } };
+    match pg.search_forward(&re, from) {
+        Ok(Some(off)) => {
+            if pg.hex { pg.top = off - off % 16; }
+            else { match pg.line_start_containing(off) { Ok(s) => pg.top = s, Err(e) => return format!("read error: {e}") } }
+            String::new()
+        }
+        Ok(None) => "Pattern not found".to_string(),
+        Err(e) => if e.kind() == io::ErrorKind::Interrupted { "Search interrupted".to_string() } else { format!("search error: {e}") },
+    }
+}
+fn pager_text(bytes: &[u8], left: usize, width: usize) -> String {
+    let (text, _) = decode_raw(bytes);
+    let mut o = String::new();
+    let mut col = 0usize;
+    let mut special = false;
+    for (idx, c) in text.chars().enumerate() {
+        if idx < left { continue; }
+        let cw = cell_width(c, col);
+        if col + cw > width { break; }
+        if let Some(s) = display_repr(c) { o.push_str(fg(Hl::Const)); o.push_str(&s); special = true; }
+        else {
+            if special { o.push_str(fg(Hl::Text)); special = false; }
+            if c == '\t' { for _ in 0..cw { o.push(' '); } } else { o.push(c); }
+        }
+        col += cw;
+    }
+    if special { o.push_str(fg(Hl::Text)); }
+    o
+}
+fn hex_row(off: u64, bytes: &[u8], width: usize) -> String {
+    let mut s = format!("{off:08x} ");
+    for i in 0..16 {
+        if i == 8 { s.push(' '); }
+        match bytes.get(i) { Some(b) => { let _ = write!(s, " {b:02x}"); } None => s.push_str("   ") }
+    }
+    s.push_str("  |");
+    for &b in bytes { s.push(if (0x20..0x7f).contains(&b) { b as char } else { '.' }); }
+    s.push('|');
+    s.chars().take(width).collect()
+}
+
 fn run()->io::Result<()> {
     unsafe { libc::setlocale(libc::LC_CTYPE,b"\0".as_ptr() as *const libc::c_char); }
     let (files,line,syntax)=parse_args();
+    let big:Vec<PathBuf>=files.iter().filter(|p|is_too_big(p)).cloned().collect();
+    let files:Vec<PathBuf>=files.into_iter().filter(|p|!is_too_big(p)).collect();
+    let only_big=files.is_empty()&&!big.is_empty();
     let mut ed=Editor::new(files,line);
     let cfg_note=ed.load_config();
     ed.syntax=ed.syntax||(syntax&&cfg!(feature="syntax"));
@@ -1446,6 +1981,12 @@ fn run()->io::Result<()> {
     if let Some(n)=cfg_note{if ed.status.starts_with("KVI ready"){ed.msg(n);}}
     ed.current=0;
 
+    for p in &big{
+        if let Err(e)=ed.view_large(p){ed.msg(format!("viewer: {e}"));}
+        ed.prev.clear();
+    }
+    if only_big{ed.running=false;}
+    if ed.buffers.len()>1&&ed.status.starts_with("KVI ready"){let n=ed.buffers.len();ed.msg(format!("{n} files: :n next, :N previous, :ls list"));}
     let mut last_size=terminal_size();
     while ed.running {
         ed.render();
@@ -1554,4 +2095,48 @@ mod binary_tests {
         assert_eq!(extract_content(body).unwrap(),"fn a() {\n}é");
     }
     #[test] fn chunked_body_is_decoded(){ assert_eq!(dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),b"Wikipedia".to_vec()); }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    fn v(s:&str)->Vec<char>{s.chars().collect()}
+    #[test] fn wrap_breaks_split_at_width(){
+        assert_eq!(wrap_breaks(&v("abcdefghij"),4),vec![0,4,8]);
+        assert_eq!(wrap_breaks(&Vec::<char>::new(),4),vec![0]);
+    }
+    #[test] fn exact_fit_does_not_add_an_empty_row(){ assert_eq!(wrap_breaks(&v("abcd"),4),vec![0]); }
+    #[test] fn row_col_counts_cells(){ assert_eq!(row_col(&v("abcdef"),2,5,10),3); assert_eq!(row_col(&v("abc"),0,0,10),0); }
+}
+#[cfg(test)]
+mod pager_tests {
+    use super::*;
+    fn tmp_pager(tag:&str,data:&[u8])->Pager{
+        let p=env::temp_dir().join(format!("kvi-pager-test-{}-{tag}",process::id()));
+        fs::write(&p,data).unwrap();
+        Pager{file:File::open(&p).unwrap(),len:data.len() as u64,top:0,left:0,hex:false}
+    }
+    #[test] fn lines_and_offsets_without_trailing_newline(){
+        let pg=tmp_pager("a",b"one\ntwo\nthree");
+        assert_eq!(pg.next_line_start(0).unwrap(),4);
+        assert_eq!(pg.next_line_start(8).unwrap(),13);
+        assert_eq!(pg.prev_line_start(8).unwrap(),4);
+        assert_eq!(pg.prev_line_start(4).unwrap(),0);
+        assert_eq!(pg.last_line_start().unwrap(),8);
+        assert_eq!(pg.lines_from(0,10).unwrap(),vec![b"one".to_vec(),b"two".to_vec(),b"three".to_vec()]);
+        assert_eq!(pg.offset_of_line(3).unwrap(),Some(8));
+        assert_eq!(pg.offset_of_line(4).unwrap(),None);
+    }
+    #[test] fn lines_and_offsets_with_trailing_newline(){
+        let pg=tmp_pager("b",b"a\nb\n");
+        assert_eq!(pg.last_line_start().unwrap(),2);
+        assert_eq!(pg.lines_from(0,10).unwrap(),vec![b"a".to_vec(),b"b".to_vec()]);
+        assert_eq!(pg.offset_of_line(3).unwrap(),None);
+    }
+    #[test] fn forward_search_finds_the_match_offset(){
+        let pg=tmp_pager("c",b"one\ntwo\nthree");
+        let re=regex::bytes::Regex::new("(?m)t.o").unwrap();
+        assert_eq!(pg.search_forward(&re,0).unwrap(),Some(4));
+        assert_eq!(pg.search_forward(&re,5).unwrap(),None);
+    }
 }

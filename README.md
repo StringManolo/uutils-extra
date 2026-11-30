@@ -17,7 +17,7 @@ It focuses on portability, low resource usage and support for a wide range of Li
 
 `clear`, `command`, `dmesg`, `file`, `find`, `getconf`, `grep`, `ldd`, `pgrep`, `pkill`, `ps`, `sed`, `wait`, `which`, `who`, `free`, `kvi`.
 
-> kvi is a vi like text editor
+> kvi is a vi/vim like text editor
 
 ## Installation
 

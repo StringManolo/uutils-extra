@@ -1,380 +1,242 @@
-🇺🇸 [English](KVI.md) | 🇪🇸 Español | 🇷🇺 [Русский](KVI.ru.md) | 🇨🇳 [简体中文](KVI.zh-CN.md)
+🇪🇸 Español | [🇺🇸 English](KVI.md) | [🇷🇺 Русский](KVI.ru.md) | [🇨🇳 简体中文](KVI.zh-CN.md)
 
-# KVI — Editor de texto para terminal
+# KVI
 
-KVI es un editor de texto ligero para terminal, con edición modal inspirada en Vim. Está incluido en Kyanite y está diseñado para ofrecer una experiencia de edición práctica sin depender de un entorno gráfico.
+KVI es un editor de texto para terminal pequeño y rápido, escrito en Rust e inspirado en `vi`/`vim`. Está a medio camino entre los dos: más cómodo que `vi` (tema integrado, resaltado de sintaxis, ratón, ajuste de líneas, varios archivos) pero mucho más ligero que Vim. Forma parte de `uutils-extra` y está pensado para Kyanite Linux, aunque funciona en cualquier terminal Linux, incluido Termux en Android.
+
+Su primera regla es **no perder nunca tus datos**: guardado atómico, copias de seguridad, recuperación tras un cierre inesperado y ninguna sobrescritura silenciosa.
+
+KVI no pretende sustituir a Vim. Está pensado para que sirva al 100 % en el trabajo diario hasta que decidas pasar a Vim o Neovim.
 
 ## Características
 
-- **Edición modal:** modos Normal e Insertar, navegación y operaciones de edición inspiradas en Vim.
-- **Edición de archivos binarios:** detección automática y conservación de los bytes originales.
-- **Resaltado de sintaxis:** disponible cuando se compila con el soporte opcional de Syntect.
-- **Configuración persistente:** personaliza opciones del editor y guárdalas para futuras sesiones.
-- **Autocompletado asistido por IA:** sugerencias opcionales mediante un endpoint compatible con OpenAI.
-- **Recuperación automática:** permite recuperar el trabajo después de una interrupción.
-- **Copias de seguridad:** conserva versiones anteriores de los archivos antes de sobrescribirlos.
-- **Edición de varios archivos:** permite cambiar entre buffers durante una sesión.
+- Edición modal como Vim: modo Normal, modo Insert y comandos con `:`. También funcionan las flechas y el ratón.
+- Un único tema de color integrado, inspirado en `habamax` de Vim.
+- Las líneas largas se ajustan, con un pequeño margen a la izquierda y una barra tenue en la última columna (el `colorcolumn` de Vim).
+- Varios archivos a la vez: `kvi a.txt b.txt`, y luego `:n` y `:N`.
+- Resaltado de sintaxis (opcional, desactivado por defecto).
+- Los archivos binarios y los que no son UTF-8 se abren y se guardan byte a byte.
+- Visor de solo lectura para archivos enormes (gigas o teras) con búsqueda rápida.
+- Pegado entre corchetes (bracketed paste): el texto pegado se inserta tal cual, como una única operación de deshacer.
+- Escritura segura: guardado atómico, detección de cambios externos, copias de seguridad y recuperación automática.
+- Autocompletado opcional con IA: OpenAI, Anthropic Claude, Google Gemini o cualquier servidor compatible con OpenAI.
+- Un archivo de configuración que se crea con un solo comando.
 
-## Instalación
-
-KVI está incluido en Kyanite. Si tu instalación dispone del paquete correspondiente, puedes instalarlo con:
-
-```sh
-kpkg add kvi
-```
-
-También puedes compilarlo desde el repositorio de `uutils-extra`, según las opciones de compilación disponibles.
-
-## Primeros pasos
-
-Abre un archivo:
+## Compilar
 
 ```sh
-kvi archivo.txt
+cargo build --release                      # binario: target/release/kvi
+cargo build --release --features syntax    # con resaltado de sintaxis
+cargo test                                 # ejecutar las pruebas
 ```
 
-Abre varios archivos:
+El resaltado de sintaxis es una *feature* opcional de Cargo (usa el crate `syntect`). Si tu `Cargo.toml` la incluye en `default`, un simple `cargo build --release` ya la incluye y `--no-default-features` la quita. Sin ella, `--syntax` y `:syntax on` solo muestran un aviso.
+
+## Inicio rápido
 
 ```sh
-kvi archivo1.txt archivo2.txt
+kvi archivo.txt              # abrir un archivo
+kvi a.txt b.txt c.txt        # abrir varios archivos
+kvi +120 archivo.txt         # abrir e ir a la línea 120
+kvi -b firmware.bin          # forzar el modo binario (byte a byte)
+kvi --view enorme.log        # forzar el visor de solo lectura
+kvi --help                   # ayuda completa
+kvi --config-demo            # imprimir un archivo de configuración de ejemplo completo
+kvi --config-path            # imprimir dónde está el archivo de configuración
 ```
 
-Abre un archivo en una línea concreta:
-
-```sh
-kvi +25 archivo.txt
-```
-
-Muestra la ayuda o la versión:
-
-```sh
-kvi --help
-kvi --version
-```
-
-Fuerza el modo binario:
-
-```sh
-kvi -b archivo
-```
-
-Activa el resaltado de sintaxis desde el inicio:
-
-```sh
-kvi --syntax archivo.rs
-```
-
-## Modos de edición
+## Teclas
 
 ### Modo Normal
 
-Es el modo inicial. Se utiliza para navegar, buscar, seleccionar texto y ejecutar operaciones de edición.
-
-### Modo Insertar
-
-Pulsa `i` para comenzar a insertar texto. Pulsa `Esc` para volver al modo Normal.
-
-Algunas operaciones, como guardar con `Ctrl-S` o solicitar una sugerencia de IA con `Ctrl-N`, también están disponibles desde el modo Insertar.
-
-## Atajos de teclado
-
-### Navegación
-
-| Tecla | Acción |
+| Teclas | Acción |
 |---|---|
-| `h`, `j`, `k`, `l` | Moverse a izquierda, abajo, arriba y derecha |
-| Flechas | Mover el cursor |
-| `w`, `b` | Avanzar o retroceder por palabras |
-| `0`, `^`, `$` | Inicio de línea, primer carácter no blanco y final de línea |
-| `gg`, `G` | Primera línea y última línea |
-| `H`, `M`, `L` | Parte superior, centro e inferior de la pantalla |
-| `Ctrl-F`, `PageDown` | Avanzar una página |
-| `Ctrl-B`, `PageUp` | Retroceder una página |
-| `n`, `N` | Siguiente o anterior resultado de búsqueda |
-| `*`, `#` | Buscar la palabra bajo el cursor hacia delante o atrás |
+| `h j k l`, flechas | Mover el cursor |
+| `w` `b` | Palabra siguiente / anterior |
+| `0` `^` `$` | Inicio de línea / primer carácter no blanco / fin de línea |
+| `gg` `G` | Primera / última línea |
+| `H` `M` `L` | Parte superior / media / inferior de la pantalla |
+| `RePág` `AvPág`, rueda del ratón | Desplazar |
+| clic del ratón | Colocar el cursor |
+| `i` `a` `I` `A` `o` `O` | Entrar en modo Insert |
+| `x` `dd` `dw` `d0` `d$` `dgg` `dG` | Borrar |
+| `cw` `cc` `ciw` `c$` `C` `D` `s` `S` | Cambiar |
+| `r` `J` | Reemplazar un carácter / unir líneas |
+| `yy` `p` `P` | Copiar línea / pegar después / pegar antes |
+| `v` `V`, luego `y` o `d` | Seleccionar caracteres / líneas, copiar o borrar |
+| `u` `Ctrl-R` `.` | Deshacer / rehacer / repetir el último cambio |
+| `/` `?` `n` `N` `*` `#` | Buscar (expresiones regulares) |
+| `m` | Poner una marca |
+| `:` | Línea de comandos |
 
-### Inserción y edición
+### Modo Insert
 
-| Tecla | Acción |
-|---|---|
-| `i` | Insertar antes del cursor |
-| `a` | Insertar después del cursor |
-| `I` | Insertar al principio de la línea |
-| `A` | Insertar al final de la línea |
-| `o`, `O` | Crear una línea debajo o encima |
-| `Esc` | Volver al modo Normal |
-| `Tab` | Insertar una tabulación o espacios según la configuración |
-| `Backspace`, `Delete` | Borrar caracteres |
-| `Insert` | Alternar el modo de sobrescritura |
-| `Ctrl-S` | Guardar el archivo |
-| `Ctrl-V` | Introducir un carácter literal |
-
-### Operaciones de texto
-
-| Tecla | Acción |
-|---|---|
-| `x` | Borrar el carácter bajo el cursor |
-| `s` | Sustituir el carácter bajo el cursor |
-| `r` + carácter | Reemplazar el carácter actual |
-| `D` | Borrar desde el cursor hasta el final de línea |
-| `C` | Cambiar desde el cursor hasta el final de línea |
-| `S` | Cambiar la línea |
-| `dd` | Borrar una línea |
-| `dw`, `d0`, `d$` | Borrar una palabra o parte de una línea |
-| `dgg`, `dG` | Borrar hasta el principio o final del archivo |
-| `cw`, `cc`, `ciw`, `c$` | Cambiar una palabra, línea, palabra interna o resto de línea |
-| `yy` | Copiar una línea |
-| `p`, `P` | Pegar después o antes |
-| `v`, `V` | Selección por caracteres o líneas |
-| `y`, `d` | Copiar o borrar la selección |
-| `u`, `Ctrl-R` | Deshacer y rehacer |
-| `.` | Repetir la última operación compatible |
-| `J` | Unir líneas |
-| `~` | Cambiar mayúsculas/minúsculas del carácter |
-
-### Búsqueda y marcas
-
-| Tecla | Acción |
-|---|---|
-| `/` | Buscar hacia delante |
-| `?` | Buscar hacia atrás |
-| `n`, `N` | Recorrer los resultados |
-| `m` + carácter | Establecer una marca |
-| `'` + carácter | Volver a una marca |
-
-### Modo Insertar
-
-| Tecla | Acción |
+| Teclas | Acción |
 |---|---|
 | `Esc` | Volver al modo Normal |
-| `Ctrl-N` | Solicitar una sugerencia de IA |
-| `Ctrl-Y` | Aceptar la sugerencia |
-| `Ctrl-E` | Descartar la sugerencia |
-| `Ctrl-V` | Introducir un carácter literal |
-
-Con `Ctrl-V` puedes introducir un byte hexadecimal usando `xHH` o un punto de código Unicode usando `uHHHH`.
-
-El pegado mediante el protocolo bracketed paste se inserta como texto literal y se trata como una única operación de deshacer.
+| Flechas, `Inicio`, `Fin`, `RePág`, `AvPág`, `Retroceso`, `Supr` | Mover y borrar |
+| `Insert` | Alternar insertar / sobrescribir |
+| `Tab` | Espacios hasta la siguiente tabulación (ver `tabstop` y `expandtab`) |
+| `Ctrl-V` y una tecla | Insertar esa tecla literalmente: `Ctrl-V Tab` (tabulador real), `Ctrl-V Enter` (`^M`) |
+| `Ctrl-V x41` | Insertar el byte `0x41` |
+| `Ctrl-V u00e9` | Insertar el carácter Unicode U+00E9 |
+| `Ctrl-S` | Guardar |
+| `Ctrl-N`, `Ctrl-Y`, `Ctrl-E` | Pedir a la IA / aceptar la sugerencia / descartarla |
 
 ## Comandos
 
-Los comandos se introducen desde la línea de comandos del editor, comenzando por `:`.
-
 | Comando | Acción |
 |---|---|
-| `:w` | Guardar |
-| `:w archivo` | Guardar con otro nombre |
-| `:w!` | Forzar el guardado |
-| `:wq` | Guardar y salir |
-| `:wq!` | Forzar el guardado y salir |
-| `:x` | Guardar si hay cambios y salir |
-| `:x!` | Forzar el guardado y salir |
-| `:q` | Salir |
-| `:q!` | Salir descartando los cambios |
-| `:e archivo` | Abrir otro archivo |
-| `:bn` | Cambiar al siguiente buffer |
-| `:bp` | Cambiar al buffer anterior |
-| `:buffer N` | Cambiar al buffer indicado |
-| `:ls` | Mostrar los buffers |
-| `:set opción` | Cambiar una opción |
-| `:saveconfig` | Guardar la configuración |
-| `:syntax on` | Activar el resaltado de sintaxis |
-| `:syntax off` | Desactivar el resaltado |
-| `:syntax info` | Mostrar información sobre la sintaxis detectada |
-| `:noh` | Limpiar el resaltado de búsqueda |
-| `:recover` | Consultar las recuperaciones disponibles |
-| `:recover-as archivo` | Exportar una recuperación a otro archivo |
-| `:recover-discard` | Descartar una recuperación pendiente |
-| `:help` | Mostrar la ayuda |
+| `:w [archivo]`, `:w! [archivo]` | Guardar (`!` ignora las comprobaciones de seguridad) |
+| `:q`, `:q!` | Salir / salir descartando los cambios |
+| `:wq`, `:x` | Guardar y salir |
+| `:e archivo` | Abrir un archivo |
+| `:ls` | Listar los archivos abiertos |
+| `:n` `:N` | Archivo siguiente / anterior (también `:next`, `:prev`, `:first`, `:last`) |
+| `:bn` `:bp` `:buffer N` | Buffer siguiente / anterior, ir al buffer N |
+| `:120` (cualquier número) | Ir a esa línea |
+| `:s/re/nuevo/g`, `:%s/re/nuevo/g` | Sustituir en la línea / en todo el archivo |
+| `:noh` | Quitar el resaltado de la búsqueda |
+| `:set` | Mostrar los ajustes; `:set opción` o `:set opción=valor` cambia uno |
+| `:saveconfig` | Guardar los ajustes en el archivo de configuración |
+| `:syntax on`, `:syntax off`, `:syntax info` | Resaltado de sintaxis; `info` indica qué sintaxis se detectó |
+| `:readonly`, `:writable` | Marcar el buffer como solo lectura / editable |
+| `:recover`, `:recover-as archivo`, `:recover-discard` | Recuperación tras un cierre inesperado |
+| `:help` | Recordatorio breve |
 
-También puedes utilizar un número para saltar a una línea concreta o `$` para ir al final del archivo.
+## Varios archivos
 
-Las formas de sustitución documentadas son:
-
-```vim
-:s/regex/replacement/g
-:%s/regex/replacement/g
-```
-
-## Soporte para archivos binarios
-
-KVI puede detectar automáticamente archivos que contienen bytes NUL, secuencias que no son UTF-8 válido o una mezcla de finales de línea LF y CRLF.
-
-También puedes forzar el modo binario:
-
-```sh
-kvi -b archivo
-```
-
-En este modo:
-
-- Los bytes originales se conservan al guardar.
-- Los caracteres no imprimibles se muestran mediante representaciones visibles, como `^@`, `^M` o `<ff>`.
-- Se conserva el estado del salto de línea final.
-- La edición no convierte silenciosamente el contenido binario en texto UTF-8.
-
-Para evitar conflictos con su representación interna, KVI rechaza archivos que ya contienen determinados caracteres del área Unicode reservada para el mapeo de bytes.
-
-**Límite actual:** los archivos de más de 128 MB no se aceptan actualmente. El soporte para archivos binarios de gran tamaño, incluidos archivos de varios gigabytes, forma parte del trabajo previsto.
-
-## Resaltado de sintaxis
-
-El resaltado de sintaxis es opcional y depende de que KVI se compile con el soporte de Syntect.
-
-Puedes activarlo al iniciar el editor:
-
-```sh
-kvi --syntax archivo.rs
-```
-
-O durante una sesión:
-
-```vim
-:syntax on
-:syntax off
-:syntax info
-```
-
-También puedes controlar esta función mediante la opción `syntax`.
-
-Para Markdown, el resaltado contempla elementos como encabezados, texto en negrita y cursiva, citas y enlaces.
+`kvi a.txt b.txt` abre cada archivo como un buffer. `:n` va al archivo siguiente y `:N` al anterior; no dan la vuelta al llegar al final. `:ls` los lista y la barra de estado muestra `buf 1/2`. Al cambiar de archivo se conservan los buffers modificados, y `:q` no deja salir mientras alguno tenga cambios sin guardar.
 
 ## Configuración
 
-KVI utiliza el archivo:
+KVI lee `~/.kvi/config` (o `$KVI_HOME/config`). Para crear un archivo completo y comentado con todas las opciones:
 
-```text
-~/.kvi/config
+```sh
+mkdir -p ~/.kvi && kvi --config-demo > ~/.kvi/config
 ```
 
-Puedes utilizar `KVI_HOME` para indicar una ubicación alternativa del directorio de datos de KVI.
+El archivo tiene un `clave=valor` por línea; `#` inicia un comentario. Las líneas sin comentar del ejemplo son los valores **por defecto**; las opciones que no tienen un valor fijo aparecen comentadas.
 
-Las opciones disponibles incluyen:
+| Opción | Por defecto | Significado |
+|---|---|---|
+| `tabstop` | `2` | Ancho de un tabulador y de la tecla Tab (1 a 16) |
+| `expandtab` | `on` | Tab inserta espacios (`off`: un tabulador real). Makefile y `*.go` siempre usan tabuladores reales |
+| `number` | `off` | Números de línea |
+| `wrap` | `on` | Ajustar las líneas largas (`off`: desplazamiento horizontal) |
+| `bar` | `on` | Barra tenue en la última columna |
+| `columns` | `auto` | Ancho del texto: `auto` (ancho del terminal, o 87 si no se puede detectar) o de 20 a 500 |
+| `syntax` | `off` | Resaltado de sintaxis |
+| `syntax_max_lines` | `200000` | No se resalta más allá de esta línea |
+| `max_file_mb` | automático | Mayor archivo que se abre en el editor. Automático: 1/24 de la RAM libre, entre 32 y 256 MB |
+| `chunk_mb` | `4` | Tamaño de los trozos de caché del visor de archivos grandes (1 a 1024) |
+| `ai_provider` | (vacío) | `openai`, `anthropic` o `gemini`; vacío lo detecta a partir de `ai_url` |
+| `ai_url` | (vacío) | Endpoint; vacío usa la URL oficial del proveedor; `{model}` se sustituye por `ai_model` |
+| `ai_model` | (vacío) | Nombre del modelo (obligatorio para `anthropic` y `gemini`) |
+| `ai_tokens` | `256` | Máximo de tokens de una sugerencia |
+| `ai_key_env` | (vacío) | Nombre de la variable de entorno que contiene la clave de la API |
 
-| Opción | Descripción |
+Dentro del editor, `:set` cambia un ajuste solo para la sesión actual y `:saveconfig` escribe `tabstop`, `expandtab`, `number`, `wrap`, `bar`, `columns` y `syntax` en el archivo. Tus comentarios y el resto de líneas se conservan.
+
+## Disposición de la pantalla
+
+Las líneas largas se ajustan al ancho del texto. Hay un margen de una columna a la izquierda (como el `foldcolumn=1` de Vim) y una barra tenue en la última columna (como `colorcolumn`).
+
+La barra solo se ve en las celdas que no contienen texto. Cuando una línea ajustada llena una fila, su texto tapa la barra; cuando una fila muestra la barra, la línea terminó ahí. Así se distingue fácilmente si una línea continúa en la fila siguiente.
+
+`columns=auto` se adapta al ancho del terminal y recurre a 87 columnas si no puede detectarlo. `:set columns=87` lo fija; si es menor que el terminal, el resto de la pantalla queda vacío. `:set nobar` oculta la barra y `:set nowrap` pasa al desplazamiento horizontal.
+
+## Resaltado de sintaxis
+
+Necesita una compilación con la feature `syntax` y está desactivado por defecto. Se activa con `--syntax`, `:syntax on` o `syntax=on`. La paleta es sobria e inspirada en habamax. Si un archivo no se resalta, `:syntax info` muestra qué sintaxis se detectó (o que no se detectó ninguna).
+
+El conjunto de sintaxis incluido puede no cubrir todos los lenguajes; algunas extensiones se asignan a la más parecida (por ejemplo TypeScript a JavaScript y Kotlin a Java) y los formatos desconocidos se muestran como texto plano. El resaltado nunca modifica el archivo ni bloquea la edición. Para mantener la velocidad, el resaltado se detiene tras `syntax_max_lines` líneas.
+
+## Archivos binarios
+
+Los archivos con bytes NUL, UTF-8 inválido o finales de línea mezclados se abren **byte a byte** en lugar de rechazarse: la barra de estado muestra `[binary]`, los bytes de control se ven como `^@`, `^M`, `^[` y los bytes inválidos como `<ff>`. Al guardar, el archivo se escribe idéntico, sin cambiar la codificación ni los finales de línea. `-b` fuerza este modo en cualquier archivo. En modo Insert, `Ctrl-V xHH` inserta un byte.
+
+## Archivos grandes
+
+Editar mantiene todo el archivo en memoria, así que el editor está limitado por `max_file_mb`. Un archivo mayor (o cualquiera si usas `--view`) se abre en un **visor de solo lectura** que nunca carga el archivo entero. Mantiene en memoria solo el primer trozo, el último trozo y unos pocos trozos alrededor del cursor, y lee el resto del disco. Los archivos de gigas o teras se abren al instante.
+
+| Teclas | Acción |
 |---|---|
-| `tabstop=N` | Número de columnas de una tabulación (1–16) |
-| `expandtab` | Insertar espacios en lugar de tabulaciones |
-| `noexpandtab` | Insertar tabulaciones reales |
-| `number` | Mostrar números de línea |
-| `nonumber` | Ocultar números de línea |
-| `syntax` | Activar el resaltado de sintaxis |
-| `nosyntax` | Desactivar el resaltado |
+| `j` `k`, flechas, rueda del ratón | Desplazar por líneas |
+| `Espacio` / `b`, `AvPág` / `RePág` | Desplazar por páginas |
+| `d` / `u` | Media página abajo / arriba |
+| `g` / `G` | Inicio / final del archivo |
+| `h` / `l` | Desplazar hacia los lados |
+| `/` `?` | Buscar hacia delante / hacia atrás (expresión regular) |
+| `n` `N` | Coincidencia siguiente / anterior, continuando desde donde estás |
+| `:120` | Ir a la línea 120 (en la vista hex: al byte 120) |
+| `:0x1F00` | Ir a un desplazamiento en bytes |
+| `:50%` | Ir a un porcentaje del archivo |
+| `:$` | Final del archivo |
+| `x` | Cambiar a la vista hexadecimal y volver |
+| `q` | Salir del visor |
 
-Valores predeterminados:
+Si buscas con `/texto` y pulsas `n` varias veces, la búsqueda continúa desde la última coincidencia, así que saltar de resultado en resultado sigue siendo rápido incluso en un archivo enorme. Un escaneo largo muestra su progreso y cualquier tecla lo cancela. Las coincidencias se resaltan. La velocidad del escaneo depende del disco y de la expresión regular.
 
-- `tabstop=2`
-- `expandtab` activado
-- `number` desactivado
+El visor muestra desplazamientos en bytes y porcentajes en vez de números de línea, no tiene resaltado de sintaxis y las coincidencias no pueden abarcar varias líneas.
 
-Ejemplos:
+## Autocompletado con IA
 
-```vim
-:set tabstop=4
-:set expandtab
-:set number
-:saveconfig
-```
+En modo Insert, pulsa `Ctrl-N` para pedir una sugerencia, `Ctrl-Y` para aceptarla y `Ctrl-E` (o cualquier otra tecla) para descartarla. La petición se hace en segundo plano, así que el editor nunca se congela. Si mueves el cursor o editas la línea mientras tanto, la sugerencia se descarta. Aceptarla se puede deshacer de una sola vez.
 
-Los cambios de configuración realizados durante la sesión no se guardan automáticamente. Utiliza `:saveconfig` para conservarlos.
-
-El guardado de opciones actualiza los ajustes gestionados por KVI sin eliminar comentarios ni otras entradas de configuración.
-
-Los archivos `Makefile` y `*.go` utilizan tabulaciones reales.
-
-### Configuración de IA
-
-KVI admite un endpoint de chat compatible con OpenAI. La configuración puede incluir:
+APIs compatibles: OpenAI y cualquier servidor compatible con OpenAI (OpenRouter, Groq, Mistral, DeepSeek, Ollama, llama-server y otros), Anthropic Claude y Google Gemini. Ejemplos para `~/.kvi/config`:
 
 ```ini
+# OpenAI
+ai_provider=openai
+ai_model=NOMBRE_DEL_MODELO
+
+# Anthropic Claude
+ai_provider=anthropic
+ai_model=NOMBRE_DEL_MODELO
+
+# Google Gemini
+ai_provider=gemini
+ai_model=NOMBRE_DEL_MODELO
+
+# Cualquier servidor compatible con OpenAI, local o remoto
 ai_url=http://127.0.0.1:8080/v1/chat/completions
-ai_model=NAME
-ai_tokens=128
 ```
 
-La variable de entorno `KVI_AI_KEY` permite proporcionar la clave de acceso.
+La clave de la API se lee del entorno, nunca del archivo de configuración: `KVI_AI_KEY` (tiene prioridad sobre todo), la variable que indique `ai_key_env`, o `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` o `GEMINI_API_KEY`. Expórtala antes de iniciar KVI.
 
-`ai_tokens` admite valores entre 1 y 4096; el valor predeterminado es 128.
-
-## Autocompletado asistido por IA
-
-Cuando la integración está configurada, puedes solicitar una sugerencia desde el modo Insertar:
-
-1. Pulsa `Ctrl-N` para solicitar una sugerencia.
-2. Pulsa `Ctrl-Y` para aceptarla.
-3. Pulsa `Ctrl-E` para descartarla.
-
-La solicitud utiliza contexto cercano al cursor: hasta 150 líneas anteriores y 50 posteriores, con límites de tamaño para el texto enviado.
-
-Si el cursor o la línea cambia mientras se procesa la solicitud, la sugerencia pendiente se descarta para evitar insertarla en una posición incorrecta.
-
-La integración utiliza HTTP sin TLS en la configuración documentada. Tenlo en cuenta al elegir el endpoint y el entorno de red.
+Los endpoints `https` usan el `curl` del sistema (KVI no incluye código TLS, lo que mantiene el binario pequeño); los endpoints `http` simples, como un servidor local, funcionan sin él. Se envían al endpoint que hayas configurado unas 150 líneas antes del cursor y 50 después. Sube `ai_tokens` para los modelos que razonan antes de responder.
 
 ## Recuperación y copias de seguridad
 
-KVI conserva datos de recuperación para ayudar a restaurar el trabajo después de una interrupción.
-
-Cuando la información de recuperación coincide con la huella del archivo original, KVI puede cargarla en el buffer como contenido modificado, sin sobrescribir el archivo original.
-
-Si el archivo original ha cambiado o ya no existe, puedes consultar las recuperaciones disponibles con:
-
-```vim
-:recover
-```
-
-Antes de aplicar una recuperación manual, KVI muestra información sobre ella y solicita confirmación. Si el buffer actual contiene cambios sin guardar, debes tener cuidado antes de reemplazarlo.
-
-Una recuperación cargada en memoria no modifica por sí sola el archivo original. Guarda explícitamente cuando hayas comprobado el contenido.
-
-Para exportar una recuperación a otro archivo:
-
-```vim
-:recover-as archivo_recuperado.txt
-```
-
-Para descartar una recuperación pendiente:
-
-```vim
-:recover-discard
-```
-
-### Copias de seguridad
-
-Antes de sobrescribir un archivo, KVI conserva una copia de la versión anterior en:
+Todo lo que guarda KVI está en `~/.kvi/` (o `$KVI_HOME/`), no junto a tus archivos:
 
 ```text
-~/.kvi/file_backups/
+~/.kvi/config
+~/.kvi/file_backups/recovery/    datos de recuperación del trabajo sin guardar
+~/.kvi/file_backups/backups/     versiones anteriores de los archivos que guardaste
+~/.kvi/file_backups/metadata/    a qué archivo pertenece cada recuperación
 ```
 
-Se mantienen las 20 copias más recientes. Las copias que exceden ese límite se eliminan únicamente cuando tienen más de siete días.
+Lo único que se crea junto a tu archivo es el temporal de vida corta `.NOMBRE.kvi-tmp-*` que se usa para la escritura atómica.
 
-## Protección de datos
+- El guardado es atómico, detecta los cambios hechos por otros programas y conserva la versión anterior en `backups/` (se guardan las 20 más recientes y las más antiguas solo se podan pasados 7 días).
+- El trabajo sin guardar se autoguarda. Al abrir un archivo cuya recuperación coincide con el del disco, la recuperación se carga en el buffer marcado como modificado, sin tocar el original; `u` vuelve al texto del disco.
+- Si el archivo ha cambiado desde entonces, no se carga ni se borra nada. `:recover` muestra los datos y pregunta antes de reemplazar nada, y además lista las recuperaciones de archivos que no están abiertos.
+- `:q!` borra los datos de recuperación de los buffers que descartas explícitamente.
 
-KVI incorpora varias medidas para reducir el riesgo de pérdida accidental de información:
+## Variables de entorno
 
-- Comprueba si el archivo ha cambiado externamente antes de guardar.
-- Evita sobrescribir silenciosamente modificaciones externas.
-- Permite forzar el guardado mediante `:w!`.
-- Utiliza escrituras atómicas mediante archivos temporales.
-- Conserva copias de seguridad de versiones anteriores.
-- Mantiene datos de recuperación para restaurar sesiones interrumpidas.
+| Variable | Significado |
+|---|---|
+| `KVI_HOME` | Directorio que se usa en lugar de `~/.kvi` |
+| `KVI_MAX_FILE_MB` | Sustituye a `max_file_mb` |
+| `KVI_AI_KEY` | Clave de la API para el autocompletado con IA |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | Claves de cada proveedor |
 
-Comprueba siempre el contenido recuperado antes de guardarlo sobre el archivo original.
+## Límites
 
-## Próximos pasos
-
-El desarrollo futuro contempla:
-
-- Soporte para archivos binarios de gran tamaño, incluidos archivos de varios gigabytes.
-- Integración con servidores LSP para funciones avanzadas de edición y análisis de código.
-- Mejoras y ampliaciones del resaltado de sintaxis.
-- Nuevas capacidades de edición y productividad.
-
-## Proyecto
-
-KVI forma parte de:
-
-- [StringManolo/uutils-extra](https://github.com/StringManolo/uutils-extra)
-- [StringManolo/kyanite](https://github.com/StringManolo/kyanite)
-
-KVI es el editor de texto de terminal incluido en Kyanite Linux.
+- La edición está limitada por la memoria (`max_file_mb`); los archivos mayores son de solo lectura en el visor.
+- Cada paso de deshacer es una copia completa del buffer, así que el deshacer se acorta (y al final se desactiva, lo que se indica con `[no undo]`) en buffers muy grandes.
+- No hay soporte de LSP.
+- Los archivos por encima de `max_file_mb` no se pueden editar, solo ver y buscar en ellos.
