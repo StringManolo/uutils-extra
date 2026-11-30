@@ -2,3 +2,11 @@
 
 # Local Netlify folder
 .netlify
+
+# Node.js dependencies
+node_modules/
+
+# Local environment secrets
+.env
+.env.*
+!.env.example
