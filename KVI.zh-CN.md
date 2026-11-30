@@ -77,6 +77,7 @@ kvi --config-path            # 打印配置文件所在位置
 | 方向键、`Home`、`End`、`PageUp`、`PageDown`、`Backspace`、`Delete` | 移动和删除 |
 | `Insert` | 切换插入 / 覆盖 |
 | `Tab` | 补空格到下一个制表位（见 `tabstop` 和 `expandtab`） |
+| 显示灰色建议时按 `Tab` | 接受该建议 |
 | `Ctrl-V` 加一个键 | 按字面插入该键：`Ctrl-V Tab`（真正的制表符）、`Ctrl-V Enter`（`^M`） |
 | `Ctrl-V x41` | 插入字节 `0x41` |
 | `Ctrl-V u00e9` | 插入 Unicode 字符 U+00E9 |
@@ -135,6 +136,9 @@ mkdir -p ~/.kvi && kvi --config-demo > ~/.kvi/config
 | `ai_model` | （空） | 模型名称（`anthropic` 和 `gemini` 必须设置） |
 | `ai_tokens` | `256` | 单次建议的最大 token 数 |
 | `ai_key_env` | （空） | 保存 API 密钥的环境变量名称 |
+| `ai_auto` | `off` | 输入时显示自动建议（灰色文字） |
+| `ai_delay` | `1.5` | 停止输入多少秒后才请求建议（0.2 到 600） |
+| `ai_min_interval` | `3` | 两次自动请求之间的最短间隔秒数（0 到 3600） |
 
 在编辑器中，`:set` 只修改当前会话的设置，`:saveconfig` 会把 `tabstop`、`expandtab`、`number`、`wrap`、`bar`、`columns` 和 `syntax` 写入文件。你的注释和其他行都会保留。
 
@@ -206,6 +210,20 @@ ai_url=http://127.0.0.1:8080/v1/chat/completions
 API 密钥从环境变量读取，绝不从配置文件读取：`KVI_AI_KEY`（优先于一切）、`ai_key_env` 指定的变量，或者 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`。请在启动 KVI 之前先导出它。
 
 `https` 地址通过系统的 `curl` 访问（KVI 本身不含 TLS 代码，因此可执行文件保持很小）；普通的 `http` 地址（例如本地服务器）无需 `curl` 即可使用。光标前约 150 行和光标后约 50 行内容会发送到你配置的地址。对于回答前会先“思考”的模型，请调大 `ai_tokens`。
+
+### 自动建议（灰色文字）
+
+除了手动按键之外，KVI 也可以像大多数 AI 插件那样自动给出建议。设置 `ai_auto=on`（或用 `:set ai_auto` 只在当前会话生效）。当你在插入模式下输入、并且光标位于行尾时，KVI 会等你停止输入 `ai_delay` 秒后再去请求 API。建议会以**灰色**显示在光标之后；如果建议有多行，其余各行显示在下方。按 `Tab` 或 `Ctrl-Y` 接受；按任何其他键都会放弃该建议，并重新开始等待。
+
+无论 `ai_auto` 如何设置，`Ctrl-N`、`Ctrl-Y` 和 `Ctrl-E` 的用法都与之前完全一样。自动模式只是一个额外选项。
+
+| 选项 | 默认值 | 含义 |
+|---|---|---|
+| `ai_auto` | `off` | 显示自动建议 |
+| `ai_delay` | `1.5` | 停止输入多少秒后才请求建议（0.2 到 600） |
+| `ai_min_interval` | `3` | 两次自动请求之间的最短间隔秒数，用于限制 API 用量（0 到 3600） |
+
+在二进制缓冲区和只读缓冲区中不会发起自动请求。每次请求都会把你文件的一部分发送给 API，可能产生费用，因此如果希望减少请求，请调大 `ai_delay` 和 `ai_min_interval`。配置问题（例如缺少 API 密钥）只会提示一次，而不是每次停顿都提示。
 
 ## 恢复与备份
 

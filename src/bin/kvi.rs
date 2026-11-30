@@ -1,8 +1,10 @@
 // KVI - small, standalone vi-style terminal editor for uutils-extra.
 
+use portable_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use regex::Regex;
 use std::env;
 use std::ffi::OsString;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -10,9 +12,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
-// use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use portable_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::fmt::Write as FmtWrite;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1706,6 +1705,59 @@ fn ai_post(
     Err(format!("HTTP {code}: {}", extract_api_error(&resp)))
   }
 }
+// Automatic suggestions (gray text) are requested when ALL of these hold: the feature is on, Insert mode,
+// nothing in flight, no suggestion already showing, the user typed since the last request, has paused for
+// `delay` seconds, and `min_interval` seconds have passed since the previous automatic request.
+fn ai_auto_due(
+  auto: bool,
+  insert: bool,
+  busy: bool,
+  pending: bool,
+  edited: bool,
+  since_key: f64,
+  delay: f64,
+  since_req: Option<f64>,
+  min_interval: f64,
+) -> bool {
+  auto
+    && insert
+    && !busy
+    && !pending
+    && edited
+    && since_key >= delay
+    && since_req.map_or(true, |s| s >= min_interval)
+}
+const MAX_GHOST_ROWS: usize = 10;
+// Gray text for one line of a suggestion, starting at screen column `start_col` of a row `tw` cells wide.
+// Returns the escape sequence to print and how many cells it uses.
+fn ghost_line(text: &str, start_col: usize, tw: usize) -> (String, usize) {
+  let mut s = String::from(fg(Hl::Comment));
+  let mut col = start_col;
+  for c in text.chars() {
+    if c == '\t' {
+      let w = cell_width(c, col).min(tw.saturating_sub(col));
+      if w == 0 {
+        break;
+      }
+      for _ in 0..w {
+        s.push(' ');
+      }
+      col += w;
+      continue;
+    }
+    if c.is_control() {
+      continue;
+    }
+    let w = char_width(c);
+    if col + w > tw {
+      break;
+    }
+    s.push(c);
+    col += w;
+  }
+  s.push_str(BASE);
+  (s, col - start_col)
+}
 fn ai_clean(s: &str) -> String {
   let mut t = s.trim_end().to_string();
   if t.starts_with("```") {
@@ -2276,6 +2328,15 @@ struct Editor {
   columns: Option<usize>,
   ai_provider: String,
   ai_key_env: String,
+  ai_auto: bool,
+  ai_delay: f64,
+  ai_min_interval: f64,
+  ai_last_key: std::time::Instant,
+  ai_last_req: Option<std::time::Instant>,
+  ai_edited: bool,
+  ai_auto_req: bool,
+  ai_ghost: bool,
+  ai_notified: bool,
 }
 fn acquire_lock(path: &Path) -> Option<PathBuf> {
   let lock = append_suffix(&recovery_path(path), ".lock");
@@ -2381,6 +2442,15 @@ impl Editor {
       columns: None,
       ai_provider: String::new(),
       ai_key_env: String::new(),
+      ai_auto: false,
+      ai_delay: 1.5,
+      ai_min_interval: 3.0,
+      ai_last_key: std::time::Instant::now(),
+      ai_last_req: None,
+      ai_edited: false,
+      ai_auto_req: false,
+      ai_ghost: false,
+      ai_notified: false,
     };
     let max_line = e.buf().lines.len().saturating_sub(1);
     e.buf_mut().y = start_line.saturating_sub(1).min(max_line);
@@ -3389,7 +3459,7 @@ impl Editor {
   }
   fn settings_line(&self) -> String {
     format!(
-      "tabstop={} {} {} {} {} columns={} syntax={}",
+      "tabstop={} {} {} {} {} columns={} syntax={} ai_auto={}",
       tabstop(),
       if self.expandtab {
         "expandtab"
@@ -3403,7 +3473,8 @@ impl Editor {
         .columns
         .map(|c| c.to_string())
         .unwrap_or_else(|| "auto".to_string()),
-      if self.syntax { "on" } else { "off" }
+      if self.syntax { "on" } else { "off" },
+      if self.ai_auto { "on" } else { "off" }
     )
   }
   // :set  |  :set tabstop=N  expandtab  noexpandtab  number  nonumber  syntax  nosyntax   (session only; :saveconfig persists)
@@ -3452,6 +3523,17 @@ impl Editor {
             }
           }
         }
+        ("ai_auto", None) => self.ai_auto = true,
+        ("noai_auto", None) => self.ai_auto = false,
+        ("ai_delay", Some(v)) => match v.parse::<f64>() {
+          Ok(n) if (0.2..=600.0).contains(&n) => self.ai_delay = n,
+          _ => notes.push(format!("ai_delay must be 0.2-600 seconds, got {v}")),
+        },
+        ("ai_min_interval", Some(v)) => match v.parse::<f64>() {
+          Ok(n) if (0.0..=3600.0).contains(&n) => self.ai_min_interval = n,
+          _ => notes
+            .push(format!("ai_min_interval must be 0-3600 seconds, got {v}")),
+        },
         ("nosyntax", None) => self.set_syntax(false),
         _ => notes.push(format!("unknown option: {a}")),
       }
@@ -3555,6 +3637,22 @@ impl Editor {
           )),
         },
         "ai_key_env" => self.ai_key_env = v.to_string(),
+        "ai_auto" => match parse_bool(v) {
+          Some(b) => self.ai_auto = b,
+          None => warn.push(format!("line {}: ai_auto needs on/off", n + 1)),
+        },
+        "ai_delay" => match v.parse::<f64>() {
+          Ok(x) if (0.2..=600.0).contains(&x) => self.ai_delay = x,
+          _ => warn
+            .push(format!("line {}: ai_delay must be 0.2-600 seconds", n + 1)),
+        },
+        "ai_min_interval" => match v.parse::<f64>() {
+          Ok(x) if (0.0..=3600.0).contains(&x) => self.ai_min_interval = x,
+          _ => warn.push(format!(
+            "line {}: ai_min_interval must be 0-3600 seconds",
+            n + 1
+          )),
+        },
         "ai_url" => self.ai_url = v.to_string(),
         "ai_model" => self.ai_model = v.to_string(),
         "ai_tokens" => match v.parse::<usize>() {
@@ -3600,8 +3698,11 @@ impl Editor {
           .unwrap_or_else(|| "auto".to_string()),
       ),
       ("syntax", onoff(self.syntax)),
+      ("ai_auto", onoff(self.ai_auto)),
+      ("ai_delay", self.ai_delay.to_string()),
+      ("ai_min_interval", self.ai_min_interval.to_string()),
     ];
-    let mut done = [false; 7];
+    let mut done = [false; 10];
     let mut out = String::new();
     if existing.is_empty() {
       out.push_str("# KVI configuration (written by :saveconfig)\n# tabstop=1..16  expandtab=on|off  number=on|off  wrap=on|off  bar=on|off  columns=auto|20..500  syntax=on|off\n# max_file_mb=N (files above it open in the read-only viewer)\n# ai_url=http://127.0.0.1:8080/v1/chat/completions  ai_model=NAME  ai_tokens=128\n");
@@ -3641,17 +3742,35 @@ impl Editor {
   }
   // ---- AI completion (Ctrl-N in Insert mode) ----
   fn ai_request(&mut self) {
+    self.ai_request_inner(false);
+  }
+  // Automatic requests never nag: configuration problems are reported once per session.
+  fn ai_fail(&mut self, auto: bool, m: String) {
+    if auto {
+      if self.ai_notified {
+        return;
+      }
+      self.ai_notified = true;
+    }
+    self.msg(m);
+  }
+  fn ai_request_inner(&mut self, auto: bool) {
     if self.ai_rx.is_some() {
-      self.msg("AI: a request is already running");
+      if !auto {
+        self.msg("AI: a request is already running");
+      }
       return;
     }
     if self.ai_url.is_empty() && self.ai_provider.is_empty() {
-      self.msg("AI is not configured: set ai_provider=openai|anthropic|gemini (plus ai_model) or ai_url in ~/.kvi/config (see kvi --config-demo)");
+      self.ai_fail(auto,"AI is not configured: set ai_provider=openai|anthropic|gemini (plus ai_model) or ai_url in ~/.kvi/config (see kvi --config-demo)".to_string());
       return;
     }
     let kind = ai_kind(&self.ai_provider, &self.ai_url);
     if self.ai_model.is_empty() && kind != AiKind::OpenAi {
-      self.msg("AI: ai_model is required for this provider");
+      self.ai_fail(
+        auto,
+        "AI: ai_model is required for this provider".to_string(),
+      );
       return;
     }
     let template = if self.ai_url.is_empty() {
@@ -3667,7 +3786,7 @@ impl Editor {
       } else {
         self.ai_key_env.clone()
       };
-      self.msg(format!("AI: no API key found; export {var} (or KVI_AI_KEY) before starting kvi"));
+      self.ai_fail(auto,format!("AI: no API key found; export {var} (or KVI_AI_KEY) before starting kvi"));
       return;
     }
     let (prefix, suffix, name, ctx) = {
@@ -3734,7 +3853,42 @@ impl Editor {
     });
     self.ai_rx = Some(rx);
     self.ai_ctx = Some(ctx);
-    self.msg("AI: thinking... (keep typing to cancel)");
+    self.ai_auto_req = auto;
+    if !auto {
+      self.msg("AI: thinking... (keep typing to cancel)");
+    }
+  }
+  // Automatic suggestions: called on every idle tick of the main loop.
+  fn ai_auto_tick(&mut self) {
+    let due = ai_auto_due(
+      self.ai_auto,
+      self.mode == Mode::Insert,
+      self.ai_rx.is_some(),
+      self.ai_suggestion.is_some(),
+      self.ai_edited,
+      self.ai_last_key.elapsed().as_secs_f64(),
+      self.ai_delay,
+      self.ai_last_req.map(|t| t.elapsed().as_secs_f64()),
+      self.ai_min_interval,
+    );
+    if !due {
+      return;
+    }
+    let ok = {
+      let b = self.buf();
+      let line = &b.lines[b.y];
+      let x = b.x.min(line.len());
+      let at_end = line[x..].iter().all(|c| c.is_whitespace());
+      let has_text = line[..x].iter().any(|c| !c.is_whitespace())
+        || (b.y > 0 && b.lines[b.y - 1].iter().any(|c| !c.is_whitespace()));
+      !b.readonly && !b.raw && at_end && has_text
+    };
+    if !ok {
+      return;
+    }
+    self.ai_edited = false;
+    self.ai_last_req = Some(std::time::Instant::now());
+    self.ai_request_inner(true);
   }
   // Called from the main loop; returns true when the screen needs a redraw.
   fn poll_ai(&mut self) -> bool {
@@ -3746,9 +3900,14 @@ impl Editor {
     };
     self.ai_rx = None;
     let ctx = self.ai_ctx.take();
+    let was_auto = std::mem::replace(&mut self.ai_auto_req, false);
     match r {
-      Err(e) => self.msg(format!("AI error: {e}")),
-      Ok(t) if t.trim().is_empty() => self.msg("AI: empty suggestion"),
+      Err(e) => self.ai_fail(was_auto, format!("AI error: {e}")),
+      Ok(t) if t.trim().is_empty() => {
+        if !was_auto {
+          self.msg("AI: empty suggestion");
+        }
+      }
       Ok(t) => {
         let same = ctx.is_some_and(|(bi, y, x, h)| {
           let b = self.buf();
@@ -3757,10 +3916,17 @@ impl Editor {
             && b.y == y
             && b.x.min(b.lines[y].len()) == x
             && line_sig(&b.lines[y]) == h
-        });
+        }) && (!was_auto || self.mode == Mode::Insert);
         if !same {
-          self
-            .msg("AI: suggestion discarded (cursor or line changed meanwhile)");
+          if !was_auto {
+            self.msg(
+              "AI: suggestion discarded (cursor or line changed meanwhile)",
+            );
+          }
+        } else if was_auto {
+          // automatic suggestion: shown as gray text after the cursor
+          self.ai_suggestion = Some(t);
+          self.ai_ghost = true;
         } else {
           let first = t.lines().next().unwrap_or("").trim().to_string();
           let n = t.lines().count();
@@ -3780,12 +3946,14 @@ impl Editor {
   }
   fn ai_accept(&mut self) {
     if let Some(t) = self.ai_suggestion.take() {
+      self.ai_ghost = false;
       self.paste_text(&t);
       self.msg("AI: inserted (u undoes it)");
     }
   }
   fn ai_dismiss(&mut self) {
     self.ai_suggestion = None;
+    self.ai_ghost = false;
     self.msg("");
   }
   fn layout(&self) -> Layout {
@@ -4947,7 +5115,13 @@ impl Editor {
         b.x = b.len();
       }
       Key::PageUp | Key::PageDown => self.handle_normal(k),
-      Key::Char('\t') => self.insert_tab(),
+      Key::Char('\t') => {
+        if self.ai_ghost && self.ai_suggestion.is_some() {
+          self.ai_accept();
+        } else {
+          self.insert_tab();
+        }
+      }
       Key::Ctrl('S') => {
         self.save_file(None, false);
       }
@@ -5221,6 +5395,11 @@ impl Editor {
       None
     };
     let mode = self.mode;
+    let ghost: Option<&String> = if self.ai_ghost && mode == Mode::Insert {
+      self.ai_suggestion.as_ref()
+    } else {
+      None
+    };
     let b = &self.buffers[self.current];
     let bounds = self
       .visual_anchor
@@ -5251,11 +5430,31 @@ impl Editor {
     };
     let mut marks: Vec<bool> = Vec::new();
     let mut marks_for = usize::MAX;
+    let mut pending: std::collections::VecDeque<String> =
+      std::collections::VecDeque::new();
     for _row in 0..content {
+      if let Some(gl) = pending.pop_front() {
+        // extra lines of a multi-line suggestion, shown below the cursor line (virtual rows)
+        let mut r = String::with_capacity(w + 32);
+        r.push_str(BASE);
+        r.push_str("\x1b[K");
+        r.push(' ');
+        for _ in 0..nw {
+          r.push(' ');
+        }
+        let (g, gused) = ghost_line(&gl, 0, tw);
+        r.push_str(&g);
+        if bar && gused < tw {
+          let _ = write!(r, "\x1b[{}G{} {}", maxw, BAR_BG, BASE);
+        }
+        rows.push(r);
+        continue;
+      }
       let mut r = String::with_capacity(w + 32);
       r.push_str(BASE);
       r.push_str("\x1b[K");
       let mut used = 0usize;
+      let mut extra: Vec<String> = Vec::new();
       if li >= b.lines.len() {
         r.push(' ');
         r.push_str(fg(Hl::Comment));
@@ -5363,6 +5562,22 @@ impl Editor {
           }
           col += cw;
         }
+        if li == b.y && sg + 1 >= br.len() {
+          if let Some(g) = ghost {
+            let mut parts = g.split('\n');
+            if let Some(first) = parts.next() {
+              let (s, u) = ghost_line(first, col, tw);
+              r.push_str(&s);
+              col += u;
+            }
+            for (n, l) in parts.enumerate() {
+              if n >= MAX_GHOST_ROWS {
+                break;
+              }
+              extra.push(l.to_string());
+            }
+          }
+        }
         used = col;
       }
       // Faint bar in the last column (Vim: colorcolumn). Text that reaches that column hides it,
@@ -5371,6 +5586,7 @@ impl Editor {
         let _ = write!(r, "\x1b[{}G{} {}", maxw, BAR_BG, BASE);
       }
       rows.push(r);
+      pending.extend(extra);
       if li < b.lines.len() {
         sg += 1;
         if sg >= br.len() {
@@ -5538,6 +5754,9 @@ CONFIGURATION FILE
     ai_model=              Model name (required for anthropic and gemini).
     ai_tokens=256          Maximum tokens of one suggestion.
     ai_key_env=            Name of the environment variable holding the API key.
+    ai_auto=off            Automatic AI suggestions, shown as gray text while you type.
+    ai_delay=1.5           Seconds without typing before a suggestion is requested (0.2-600).
+    ai_min_interval=3      Minimum seconds between two automatic requests (0-3600).
   Inside the editor: :set shows the settings, :set tabstop=4 / expandtab / noexpandtab / number /
   nonumber / wrap / nowrap / bar / nobar / columns=87 / columns=auto / syntax / nosyntax change them
   for the session, and :saveconfig writes them to the file (comments and other lines are kept).
@@ -5555,6 +5774,9 @@ INSERT MODE
   Tab         spaces up to the next tab stop (see tabstop / expandtab)
   Ctrl-V      next key literally: Ctrl-V Tab, Ctrl-V Enter (^M), Ctrl-V xHH (byte), Ctrl-V uHHHH
   Ctrl-N      ask the AI for a completion; Ctrl-Y accepts it, Ctrl-E (or any other key) dismisses
+  Gray text   with ai_auto=on a gray suggestion appears by itself after you pause (ai_delay) with the
+              cursor at the end of a line: Tab or Ctrl-Y accepts it, any other key dismisses it.
+              Ctrl-N / Ctrl-Y / Ctrl-E keep working the same whatever ai_auto is.
   Pasting is bracketed: pasted text is inserted literally as ONE undo step.
 
 COMMANDS
@@ -5597,6 +5819,9 @@ AI COMPLETION
   The API key is read from the environment, never from the config file: KVI_AI_KEY (overrides all),
   the variable named by ai_key_env, or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY.
   About 150 lines before and 50 after the cursor are sent to the endpoint you configured.
+  Automatic suggestions (ai_auto=on) make one request per typing pause, at most one every
+  ai_min_interval seconds; raise ai_delay and ai_min_interval to use the API less. They are skipped
+  in binary and read-only buffers. :set ai_auto / :set noai_auto toggle them for the session.
 
 FILES, SAFETY AND RECOVERY
   ~/.kvi/config                            configuration
@@ -5678,6 +5903,17 @@ ai_tokens=256
 # ANTHROPIC_API_KEY or GEMINI_API_KEY, according to the provider (KVI_AI_KEY overrides all).
 # Never write the key itself in this file.
 #ai_key_env=MY_API_KEY
+
+# ---------------------------------------------------------------- Automatic AI suggestions (gray text)
+# Like most AI plugins, KVI can suggest by itself while you type in Insert mode (with the cursor at the end
+# of a line): after you pause, the suggestion appears in gray; Tab or Ctrl-Y accepts it, any other key
+# dismisses it. The manual keys Ctrl-N / Ctrl-Y / Ctrl-E work the same whatever these settings are.
+# Needs the AI settings above (provider or URL, model, key).
+ai_auto=off
+# Seconds you must stop typing before a suggestion is requested (0.2 to 600).
+ai_delay=1.5
+# Minimum seconds between two automatic requests, to limit how much the API is used (0 to 3600).
+ai_min_interval=3
 "#;
 fn print_help() {
   print!("{}", HELP_TEXT.replace("@VERSION@", VERSION));
@@ -6442,10 +6678,17 @@ fn run() -> io::Result<()> {
       if ed.poll_ai() {
         ed.render();
       }
+      ed.ai_auto_tick();
       if ed.status != old_status {
         ed.render();
       }
-      match wait_for_input(if ed.ai_rx.is_some() { 100 } else { 500 }) {
+      match wait_for_input(
+        if ed.ai_rx.is_some() || (ed.ai_auto && ed.mode == Mode::Insert) {
+          100
+        } else {
+          500
+        },
+      ) {
         Ok(true) => match read_key() {
           Ok(k) => break Some(k),
           Err(e) => {
@@ -6470,9 +6713,23 @@ fn run() -> io::Result<()> {
     let Some(k) = key else {
       break;
     };
-    if ed.ai_suggestion.is_some() && k != Key::Ctrl('Y') {
+    if ed.mode == Mode::Insert {
+      ed.ai_edited = true;
+      ed.ai_last_key = std::time::Instant::now();
+    }
+    if k == Key::Escape {
+      ed.ai_edited = false;
+    }
+    if ed.ai_suggestion.is_some()
+      && k != Key::Ctrl('Y')
+      && !(ed.ai_ghost && k == Key::Char('\t'))
+    {
+      let was_ghost = ed.ai_ghost;
       ed.ai_suggestion = None;
-      ed.msg("");
+      ed.ai_ghost = false;
+      if !was_ghost {
+        ed.msg("");
+      }
     }
     match k {
       Key::Ctrl('S') => {
@@ -6884,5 +7141,70 @@ mod ai_and_config_tests {
         }
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod ghost_tests {
+  use super::*;
+  #[test]
+  fn auto_suggestion_waits_for_the_pause_and_the_interval() {
+    // auto, insert, not busy, nothing pending, edited
+    assert!(!ai_auto_due(
+      true, true, false, false, true, 0.5, 1.5, None, 3.0
+    )); // still typing
+    assert!(ai_auto_due(
+      true, true, false, false, true, 1.5, 1.5, None, 3.0
+    )); // paused long enough
+    assert!(!ai_auto_due(
+      true,
+      true,
+      false,
+      false,
+      true,
+      2.0,
+      1.5,
+      Some(1.0),
+      3.0
+    )); // too soon after the last request
+    assert!(ai_auto_due(
+      true,
+      true,
+      false,
+      false,
+      true,
+      2.0,
+      1.5,
+      Some(3.0),
+      3.0
+    ));
+    assert!(!ai_auto_due(
+      false, true, false, false, true, 9.0, 1.5, None, 3.0
+    )); // feature off
+    assert!(!ai_auto_due(
+      true, false, false, false, true, 9.0, 1.5, None, 3.0
+    )); // not in Insert mode
+    assert!(!ai_auto_due(
+      true, true, true, false, true, 9.0, 1.5, None, 3.0
+    )); // request already running
+    assert!(!ai_auto_due(
+      true, true, false, true, true, 9.0, 1.5, None, 3.0
+    )); // a suggestion is already showing
+    assert!(!ai_auto_due(
+      true, true, false, false, false, 9.0, 1.5, None, 3.0
+    )); // nothing typed since the last request
+  }
+  #[test]
+  fn ghost_line_is_gray_and_stops_at_the_row_end() {
+    let (s, used) = ghost_line("abcdef", 0, 3);
+    assert_eq!(used, 3);
+    assert!(
+      s.starts_with("\x1b[38;5;243m") && s.contains("abc") && !s.contains('d')
+    );
+    let (_, used) = ghost_line("ab", 5, 10);
+    assert_eq!(used, 2);
+    let (s, used) = ghost_line("a\u{1b}b", 0, 10); // control characters are never sent to the terminal
+    assert_eq!(used, 2);
+    assert_eq!(s.matches('\u{1b}').count(), 4); // only our own sequences: 1 gray + 3 in the reset
   }
 }

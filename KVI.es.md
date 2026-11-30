@@ -77,6 +77,7 @@ kvi --config-path            # imprimir dónde está el archivo de configuració
 | Flechas, `Inicio`, `Fin`, `RePág`, `AvPág`, `Retroceso`, `Supr` | Mover y borrar |
 | `Insert` | Alternar insertar / sobrescribir |
 | `Tab` | Espacios hasta la siguiente tabulación (ver `tabstop` y `expandtab`) |
+| `Tab` mientras se muestra una sugerencia en gris | Aceptar la sugerencia |
 | `Ctrl-V` y una tecla | Insertar esa tecla literalmente: `Ctrl-V Tab` (tabulador real), `Ctrl-V Enter` (`^M`) |
 | `Ctrl-V x41` | Insertar el byte `0x41` |
 | `Ctrl-V u00e9` | Insertar el carácter Unicode U+00E9 |
@@ -135,6 +136,9 @@ El archivo tiene un `clave=valor` por línea; `#` inicia un comentario. Las lín
 | `ai_model` | (vacío) | Nombre del modelo (obligatorio para `anthropic` y `gemini`) |
 | `ai_tokens` | `256` | Máximo de tokens de una sugerencia |
 | `ai_key_env` | (vacío) | Nombre de la variable de entorno que contiene la clave de la API |
+| `ai_auto` | `off` | Mostrar sugerencias automáticas (texto gris) mientras escribes |
+| `ai_delay` | `1.5` | Segundos sin escribir antes de pedir una sugerencia (0,2 a 600) |
+| `ai_min_interval` | `3` | Segundos mínimos entre dos peticiones automáticas (0 a 3600) |
 
 Dentro del editor, `:set` cambia un ajuste solo para la sesión actual y `:saveconfig` escribe `tabstop`, `expandtab`, `number`, `wrap`, `bar`, `columns` y `syntax` en el archivo. Tus comentarios y el resto de líneas se conservan.
 
@@ -206,6 +210,20 @@ ai_url=http://127.0.0.1:8080/v1/chat/completions
 La clave de la API se lee del entorno, nunca del archivo de configuración: `KVI_AI_KEY` (tiene prioridad sobre todo), la variable que indique `ai_key_env`, o `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` o `GEMINI_API_KEY`. Expórtala antes de iniciar KVI.
 
 Los endpoints `https` usan el `curl` del sistema (KVI no incluye código TLS, lo que mantiene el binario pequeño); los endpoints `http` simples, como un servidor local, funcionan sin él. Se envían al endpoint que hayas configurado unas 150 líneas antes del cursor y 50 después. Sube `ai_tokens` para los modelos que razonan antes de responder.
+
+### Sugerencias automáticas (texto gris)
+
+Además de las teclas manuales, KVI puede sugerir por sí solo, como la mayoría de los plugins de IA. Activa `ai_auto=on` (o usa `:set ai_auto` para la sesión actual). Mientras escribes en modo Insert y el cursor está al final de una línea, KVI espera a que lleves `ai_delay` segundos sin escribir y entonces consulta la API. La sugerencia aparece en **gris** después del cursor; si tiene varias líneas, las demás se muestran debajo. Pulsa `Tab` o `Ctrl-Y` para aceptarla. Cualquier otra tecla la descarta y la espera vuelve a empezar.
+
+`Ctrl-N`, `Ctrl-Y` y `Ctrl-E` siguen funcionando exactamente igual que antes, sea cual sea el valor de `ai_auto`. El modo automático es solo un añadido.
+
+| Opción | Por defecto | Significado |
+|---|---|---|
+| `ai_auto` | `off` | Mostrar sugerencias automáticas |
+| `ai_delay` | `1.5` | Segundos sin escribir antes de pedir una sugerencia (0,2 a 600) |
+| `ai_min_interval` | `3` | Segundos mínimos entre dos peticiones automáticas, para limitar el uso de la API (0 a 3600) |
+
+Las peticiones automáticas se omiten en buffers binarios y de solo lectura. Cada petición envía parte de tu archivo a la API y puede costar dinero, así que sube `ai_delay` y `ai_min_interval` si quieres menos peticiones. Los problemas de configuración (por ejemplo, falta la clave de la API) se avisan una sola vez, no en cada pausa.
 
 ## Recuperación y copias de seguridad
 
