@@ -1,7 +1,6 @@
 # TODO
 
 ### Missing/Intened/Maybe
-- env
 - curl
 
 ### grep
