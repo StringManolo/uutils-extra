@@ -224,6 +224,10 @@ fn read_byte() -> io::Result<u8> {
 fn byte_timeout(ms: i32) -> Option<u8> {
   next_byte(ms).ok().flatten()
 }
+// True when another key is already waiting (typed ahead, key repeat, mouse wheel burst).
+fn input_pending() -> bool {
+  INBUF.with(|q| !q.borrow().is_empty()) || fill_input(0).unwrap_or(false)
+}
 fn wait_for_input(ms: i32) -> io::Result<bool> {
   if INBUF.with(|q| !q.borrow().is_empty()) {
     return Ok(true);
@@ -407,6 +411,13 @@ pub enum Hl {
   Type,
   Ident,
   Const,
+}
+// Text style of a run of cells in the renderer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sty {
+  Plain(Hl),
+  Sel,
+  Hit,
 }
 const BASE: &str = "\x1b[0m\x1b[48;5;234m\x1b[38;5;251m";
 const BAR_BG: &str = "\x1b[48;5;235m"; // faint bar: barely lighter than the 234 background
@@ -4796,6 +4807,303 @@ impl Editor {
       "Selection yanked"
     });
   }
+  // ---- Motions shared by Normal and Visual mode ----
+  // Returns true when `k` was a cursor motion (and has been applied).
+  fn motion(&mut self, k: Key) -> bool {
+    match k {
+      Key::Up | Key::Char('k') => self.vertical(-1),
+      Key::Down | Key::Char('j') => self.vertical(1),
+      Key::Left | Key::Char('h') => self.move_left(),
+      Key::Right | Key::Char('l') => self.move_right(),
+      Key::Home | Key::Char('0') => {
+        let b = self.buf_mut();
+        b.x = 0;
+        b.has_want = false;
+      }
+      Key::End | Key::Char('$') => {
+        let b = self.buf_mut();
+        b.x = b.len().saturating_sub(1);
+        // like Vim: after $, j/k stay at the end of each line
+        b.want = usize::MAX;
+        b.has_want = true;
+        b.last_vx = b.x;
+      }
+      Key::Char('^') => {
+        let b = self.buf_mut();
+        b.x = b.lines[b.y]
+          .iter()
+          .position(|c| !c.is_whitespace())
+          .unwrap_or(0);
+        b.has_want = false;
+      }
+      Key::PageUp | Key::Ctrl('B') => self.scroll_page(-1, false),
+      Key::PageDown | Key::Ctrl('F') => self.scroll_page(1, false),
+      Key::Ctrl('U') => self.scroll_page(-1, true),
+      Key::Ctrl('D') => self.scroll_page(1, true),
+      Key::Char('w') => self.word_forward(),
+      Key::Char('b') => self.word_backward(),
+      Key::Char('e') => self.word_end(),
+      Key::Char('}') => self.paragraph(true),
+      Key::Char('{') => self.paragraph(false),
+      Key::Char('G') => {
+        let y = self.buf().lines.len() - 1;
+        self.move_to(y, 0);
+      }
+      Key::Char('H') => {
+        let y = self.buf().row_off;
+        self.move_to(y, 0)
+      }
+      Key::Char('M') => {
+        let content = self.layout().content;
+        let y = (self.buf().row_off + content / 2).min(self.buf().lines.len() - 1);
+        self.move_to(y, 0)
+      }
+      Key::Char('L') => {
+        let content = self.layout().content;
+        let y = (self.buf().row_off + content.saturating_sub(1))
+          .min(self.buf().lines.len() - 1);
+        self.move_to(y, 0)
+      }
+      Key::Char('n') => self.search(false),
+      Key::Char('N') => self.search(true),
+      Key::Char('*') => self.search_word(false),
+      Key::Char('#') => self.search_word(true),
+      _ => return false,
+    }
+    true
+  }
+  // PageUp/PageDown (full page) and Ctrl-U/Ctrl-D (half page): the view and the cursor move
+  // together, so the cursor keeps its place on screen instead of jumping to the bottom edge.
+  fn scroll_page(&mut self, dir: isize, half: bool) {
+    let content = self.layout().content;
+    let n = if half {
+      (content / 2).max(1)
+    } else {
+      content.saturating_sub(2).max(1)
+    };
+    let last = self.buf().lines.len() - 1;
+    let (y, x) = (self.buf().y, self.buf().x);
+    let ny = if dir < 0 {
+      y.saturating_sub(n)
+    } else {
+      (y + n).min(last)
+    };
+    {
+      let b = self.buf_mut();
+      b.row_off = if dir < 0 {
+        b.row_off.saturating_sub(n)
+      } else {
+        (b.row_off + n).min(last)
+      };
+      b.sub_off = 0;
+    }
+    if ny == y {
+      return;
+    }
+    let want = if self.buf().has_want { self.buf().want } else { x };
+    self.move_to(ny, want);
+    let b = self.buf_mut();
+    b.want = want;
+    b.has_want = true;
+    b.last_vx = b.x;
+  }
+  // `e`: end of the current/next word (word chars and punctuation runs are separate words).
+  fn word_end(&mut self) {
+    let (y, x) = {
+      let b = self.buf();
+      let lines = &b.lines;
+      let total = lines.len();
+      let class = |c: char| {
+        if c.is_whitespace() {
+          0u8
+        } else if c.is_alphanumeric() || c == '_' {
+          1
+        } else {
+          2
+        }
+      };
+      let step = |y: &mut usize, x: &mut usize| -> bool {
+        if *x + 1 < lines[*y].len() {
+          *x += 1;
+          return true;
+        }
+        let mut ny = *y + 1;
+        while ny < total && lines[ny].is_empty() {
+          ny += 1;
+        }
+        if ny < total {
+          *y = ny;
+          *x = 0;
+          true
+        } else {
+          false
+        }
+      };
+      let (mut y, mut x) = (b.y, b.x);
+      if !step(&mut y, &mut x) {
+        return;
+      }
+      while class(lines[y][x]) == 0 {
+        if !step(&mut y, &mut x) {
+          break;
+        }
+      }
+      let c0 = class(lines[y][x]);
+      if c0 != 0 {
+        while x + 1 < lines[y].len() && class(lines[y][x + 1]) == c0 {
+          x += 1;
+        }
+      }
+      (y, x)
+    };
+    self.move_to(y, x);
+  }
+  // `}` / `{`: next / previous blank line after a block of text.
+  fn paragraph(&mut self, forward: bool) {
+    let y = {
+      let lines = &self.buf().lines;
+      let last = lines.len() - 1;
+      let blank = |i: usize| lines[i].iter().all(|c| c.is_whitespace());
+      let mut y = self.buf().y;
+      if forward {
+        while y < last && blank(y) {
+          y += 1;
+        }
+        while y < last && !blank(y) {
+          y += 1;
+        }
+      } else {
+        while y > 0 && blank(y) {
+          y -= 1;
+        }
+        while y > 0 && !blank(y) {
+          y -= 1;
+        }
+      }
+      y
+    };
+    self.move_to(y, 0);
+  }
+  fn exit_visual(&mut self) {
+    self.mode = Mode::Normal;
+    self.visual_anchor = None;
+    self.pending = None;
+    let b = self.buf_mut();
+    b.x = b.x.min(b.len().saturating_sub(1));
+    self.msg("");
+  }
+  fn handle_visual(&mut self, k: Key) {
+    if let Some(p) = self.pending.take() {
+      match (p, k) {
+        ('g', Key::Char('g')) => self.move_to(0, 0),
+        _ => {}
+      }
+      return;
+    }
+    if self.motion(k) {
+      return;
+    }
+    match k {
+      Key::Escape => self.exit_visual(),
+      Key::Char('g') => self.pending = Some('g'),
+      Key::Char('v') => {
+        if self.mode == Mode::Visual {
+          self.exit_visual();
+        } else {
+          self.mode = Mode::Visual;
+          self.msg("-- VISUAL --");
+        }
+      }
+      Key::Char('V') => {
+        if self.mode == Mode::VisualLine {
+          self.exit_visual();
+        } else {
+          self.mode = Mode::VisualLine;
+          self.msg("-- VISUAL LINE --");
+        }
+      }
+      // o: jump to the other end of the selection
+      Key::Char('o') => {
+        if let Some((ay, ax)) = self.visual_anchor {
+          let cur = (self.buf().y, self.buf().x);
+          self.visual_anchor = Some(cur);
+          self.move_to(ay, ax);
+        }
+      }
+      Key::Char('y') => self.visual_yank_delete(false),
+      Key::Char('d') | Key::Char('x') | Key::Delete => {
+        self.visual_yank_delete(true)
+      }
+      Key::Char('c') | Key::Char('s') => {
+        let linewise = self.mode == Mode::VisualLine;
+        let (top, count) = match self.visual_anchor {
+          Some((ay, _)) => {
+            let cy = self.buf().y;
+            (ay.min(cy), ay.max(cy) - ay.min(cy) + 1)
+          }
+          None => (self.buf().y, 1),
+        };
+        let all = count >= self.buf().lines.len();
+        self.visual_yank_delete(true);
+        if linewise {
+          // the deleted lines become one empty line to type into (Vim's V..c)
+          let b = self.buf_mut();
+          if !all {
+            let y = top.min(b.lines.len());
+            b.lines.insert(y, vec![]);
+            b.y = y;
+          }
+          b.x = 0;
+          b.changed();
+        }
+        self.enter_insert_grouped();
+      }
+      Key::Char('p') => {
+        self.exit_visual();
+        self.paste(true);
+      }
+      Key::Char('P') => {
+        self.exit_visual();
+        self.paste(false);
+      }
+      Key::Char('~') | Key::Char('u') | Key::Char('U') => {
+        let Some((ay, ax)) = self.visual_anchor else {
+          return;
+        };
+        let cur = (self.buf().y, self.buf().x);
+        let ((sy, sx), (ey, ex)) =
+          if (ay, ax) <= cur { ((ay, ax), cur) } else { (cur, (ay, ax)) };
+        let linewise = self.mode == Mode::VisualLine;
+        self.save_undo();
+        let b = self.buf_mut();
+        for y in sy..=ey {
+          let l = &mut b.lines[y];
+          let a = if linewise || y > sy { 0 } else { sx.min(l.len()) };
+          let z = if linewise || y < ey { l.len() } else { (ex + 1).min(l.len()) };
+          for c in l[a..z.max(a)].iter_mut() {
+            *c = match k {
+              Key::Char('u') => c.to_lowercase().next().unwrap_or(*c),
+              Key::Char('U') => c.to_uppercase().next().unwrap_or(*c),
+              _ if c.is_lowercase() => c.to_uppercase().next().unwrap_or(*c),
+              _ => c.to_lowercase().next().unwrap_or(*c),
+            };
+          }
+        }
+        b.y = sy;
+        b.x = if linewise { 0 } else { sx };
+        b.changed();
+        self.exit_visual();
+      }
+      Key::Mouse {
+        button,
+        x,
+        y,
+        release,
+        wheel,
+      } => self.mouse(button, x, y, release, wheel),
+      _ => {}
+    }
+  }
   fn handle_normal(&mut self, k: Key) {
     if let Some(p) = self.pending.take() {
       match (p, k) {
@@ -4863,41 +5171,10 @@ impl Editor {
       };
       return;
     }
+    if self.motion(k) {
+      return;
+    }
     match k {
-      Key::Up | Key::Char('k') => self.vertical(-1),
-      Key::Down | Key::Char('j') => self.vertical(1),
-      Key::Left | Key::Char('h') => self.move_left(),
-      Key::Right | Key::Char('l') => self.move_right(),
-      Key::Home | Key::Char('0') => self.buf_mut().x = 0,
-      Key::End | Key::Char('$') => {
-        let b = self.buf_mut();
-        b.x = b.len().saturating_sub(1);
-      }
-      Key::Char('^') => {
-        let b = self.buf_mut();
-        b.x = b.lines[b.y]
-          .iter()
-          .position(|c| !c.is_whitespace())
-          .unwrap_or(0);
-      }
-      Key::PageUp => {
-        let (_, h) = terminal_size();
-        let (y, x) = (
-          self.buf().y.saturating_sub(h.saturating_sub(2)),
-          self.buf().x,
-        );
-        self.move_to(y, x)
-      }
-      Key::PageDown => {
-        let (_, h) = terminal_size();
-        let (y, x) = (
-          (self.buf().y + h.saturating_sub(2)).min(self.buf().lines.len() - 1),
-          self.buf().x,
-        );
-        self.move_to(y, x)
-      }
-      Key::Char('w') => self.word_forward(),
-      Key::Char('b') => self.word_backward(),
       Key::Char('i') => {
         self.mode = Mode::Insert;
         self.buf_mut().last_insert_snapshot = false;
@@ -4971,10 +5248,6 @@ impl Editor {
       Key::Char('P') => self.paste(false),
       Key::Char('u') => self.undo(),
       Key::Ctrl('R') => self.redo(),
-      Key::Char('G') => {
-        let y = self.buf().lines.len() - 1;
-        self.move_to(y, 0);
-      }
       Key::Char('v') => {
         self.mode = Mode::Visual;
         self.visual_anchor = Some((self.buf().y, self.buf().x));
@@ -5001,10 +5274,6 @@ impl Editor {
           self.search(true);
         }
       }
-      Key::Char('n') => self.search(false),
-      Key::Char('N') => self.search(true),
-      Key::Char('*') => self.search_word(false),
-      Key::Char('#') => self.search_word(true),
       Key::Char(':') => {
         let c = self.prompt(":");
         self.command(&c);
@@ -5035,21 +5304,6 @@ impl Editor {
           };
           self.buf_mut().changed();
         }
-      }
-      Key::Char('H') => {
-        let y = self.buf().row_off;
-        self.move_to(y, 0)
-      }
-      Key::Char('M') => {
-        let (_, h) = terminal_size();
-        let y = (self.buf().row_off + h / 2).min(self.buf().lines.len() - 1);
-        self.move_to(y, 0)
-      }
-      Key::Char('L') => {
-        let (_, h) = terminal_size();
-        let y = (self.buf().row_off + h.saturating_sub(3))
-          .min(self.buf().lines.len() - 1);
-        self.move_to(y, 0)
       }
       Key::Mouse {
         button,
@@ -5162,34 +5416,7 @@ impl Editor {
     match self.mode {
       Mode::Normal => self.handle_normal(k),
       Mode::Insert => self.handle_insert(k),
-      Mode::Visual | Mode::VisualLine => match k {
-        Key::Escape => {
-          self.mode = Mode::Normal;
-          self.visual_anchor = None;
-        }
-        Key::Up | Key::Char('k') => self.vertical(-1),
-        Key::Down | Key::Char('j') => self.vertical(1),
-        Key::Left | Key::Char('h') => self.move_left(),
-        Key::Right | Key::Char('l') => self.move_right(),
-        Key::Char('y') => self.visual_yank_delete(false),
-        Key::Char('d') | Key::Char('x') => self.visual_yank_delete(true),
-        Key::Char('p') => {
-          self.mode = Mode::Normal;
-          self.paste(true);
-        }
-        Key::Char('P') => {
-          self.mode = Mode::Normal;
-          self.paste(false);
-        }
-        Key::Mouse {
-          button,
-          x,
-          y,
-          release,
-          wheel,
-        } => self.mouse(button, x, y, release, wheel),
-        _ => {}
-      },
+      Mode::Visual | Mode::VisualLine => self.handle_visual(k),
       Mode::Command => {}
     }
   }
@@ -5500,7 +5727,23 @@ impl Editor {
         } else {
           line.len()
         };
-        let mut cur = Hl::Text;
+        // Current SGR state of the row. Escapes are only emitted when the state changes, so a
+        // selected (or search-highlighted) run costs one escape, not ~30 bytes per character.
+        // That per-character overhead is what made scrolling in Visual mode lag.
+        let mut sty = Sty::Plain(Hl::Text);
+        // Selection range of this line as [sel_a, sel_z) in char indices (empty if none).
+        let (sel_a, sel_z) = match bounds {
+          Some((a, z)) if li >= a.0 && li <= z.0 => {
+            if mode == Mode::VisualLine {
+              (0, usize::MAX)
+            } else {
+              let sa = if li == a.0 { a.1 } else { 0 };
+              let sz = if li == z.0 { z.1 + 1 } else { usize::MAX };
+              (sa, sz)
+            }
+          }
+          _ => (0, 0),
+        };
         let mut col = 0usize;
         for idx in start..end {
           let c = line[idx];
@@ -5511,56 +5754,67 @@ impl Editor {
           if !wrap && col + cw > tw {
             break;
           }
-          let selected = if let Some((a, z)) = bounds {
-            if mode == Mode::VisualLine {
-              li >= a.0 && li <= z.0
-            } else if li < a.0 || li > z.0 {
-              false
-            } else if a.0 == z.0 {
-              idx >= a.1 && idx <= z.1
-            } else if li == a.0 {
-              idx >= a.1
-            } else if li == z.0 {
-              idx <= z.1
-            } else {
-              true
-            }
-          } else {
-            false
-          };
+          let selected = idx >= sel_a && idx < sel_z;
           let hit = marks.get(idx).copied().unwrap_or(false);
-          if selected {
-            r.push_str("\x1b[7m");
+          let special = if c == '\t' { None } else { display_repr(c) };
+          let want = if selected {
+            Sty::Sel
           } else if hit {
-            r.push_str("\x1b[43;30m");
+            Sty::Hit
+          } else if special.is_some() {
+            Sty::Plain(Hl::Const)
           } else {
-            let k = classes
-              .and_then(|cl| cl.get(idx))
-              .copied()
-              .unwrap_or(Hl::Text);
-            if k != cur {
-              r.push_str(fg(k));
-              cur = k;
+            Sty::Plain(
+              classes
+                .and_then(|cl| cl.get(idx))
+                .copied()
+                .unwrap_or(Hl::Text),
+            )
+          };
+          if want != sty {
+            match want {
+              Sty::Sel => {
+                r.push_str(BASE);
+                r.push_str("\x1b[7m");
+              }
+              Sty::Hit => {
+                r.push_str(BASE);
+                r.push_str("\x1b[43;30m");
+              }
+              Sty::Plain(k) => {
+                if !matches!(sty, Sty::Plain(_)) {
+                  r.push_str(BASE);
+                }
+                if k != Hl::Text || matches!(sty, Sty::Plain(_)) {
+                  r.push_str(fg(k));
+                }
+              }
             }
+            sty = want;
           }
           if c == '\t' {
             for _ in 0..cw {
               r.push(' ');
             }
-          } else if let Some(s) = display_repr(c) {
-            if !selected && !hit {
-              r.push_str(fg(Hl::Const));
-              cur = Hl::Const;
-            }
+          } else if let Some(s) = special {
             r.push_str(&s);
           } else {
             r.push(c);
           }
-          if selected || hit {
-            r.push_str(BASE);
-            cur = Hl::Text;
-          }
           col += cw;
+        }
+        // An empty selected line still shows one selected cell, as in Vim.
+        if line.is_empty() && sel_a < sel_z && sel_a == 0 && col < tw {
+          if sty != Sty::Sel {
+            r.push_str(BASE);
+            r.push_str("\x1b[7m");
+          }
+          r.push(' ');
+          col += 1;
+          sty = Sty::Sel;
+        }
+        if !matches!(sty, Sty::Plain(_)) {
+          r.push_str(BASE);
         }
         if li == b.y && sg + 1 >= br.len() {
           if let Some(g) = ghost {
@@ -5762,12 +6016,19 @@ CONFIGURATION FILE
   for the session, and :saveconfig writes them to the file (comments and other lines are kept).
 
 NORMAL MODE
-  Move     h j k l and arrows, w b, 0 ^ $, gg G, H M L, PageUp PageDown, mouse click and wheel
+  Move     h j k l and arrows, w b e, 0 ^ $, { }, gg G, H M L, PageUp PageDown (Ctrl-F Ctrl-B),
+           Ctrl-D Ctrl-U (half page), mouse click and wheel
   Insert   i a A I o O      Esc returns to Normal mode
   Edit     x dd dw d0 d$ dgg dG, cw cc ciw c$, C D s S r J, u (undo), Ctrl-R (redo), . (repeat)
   Copy     yy p P, v (select) V (select lines) then y or d
   Search   / ? n N * #  (regular expressions), m' marks
   Other    : starts a command
+
+VISUAL MODE (v characters, V lines)
+  Move     every Normal-mode motion: h j k l, w b e, 0 ^ $, { }, gg G, H M L, PageUp PageDown,
+           Ctrl-D Ctrl-U Ctrl-F Ctrl-B, n N * #, mouse click and wheel
+  Act      y (yank)  d x (delete)  c s (change)  p P (paste)  ~ u U (toggle/lower/upper case)
+  Other    o (go to the other end)  v V (switch kind, or leave)  Esc (leave)
 
 INSERT MODE
   Arrows Home End PageUp PageDown Backspace Delete Insert (overwrite) Ctrl-S (save)
@@ -6670,8 +6931,16 @@ fn run() -> io::Result<()> {
     ed.msg(format!("{n} files: :n next, :N previous, :ls list"));
   }
   let mut last_size = terminal_size();
+  let mut last_render = std::time::Instant::now();
   while ed.running {
-    ed.render();
+    // Skip drawing intermediate frames while keys are queued (held j/k, wheel bursts): handle
+    // them all, then draw once. Still draw at least every 40 ms so the screen keeps moving.
+    if !input_pending()
+      || last_render.elapsed() >= Duration::from_millis(40)
+    {
+      ed.render();
+      last_render = std::time::Instant::now();
+    }
     let key: Option<Key> = loop {
       let old_status = ed.status.clone();
       ed.autosave();
