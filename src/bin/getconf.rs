@@ -80,7 +80,10 @@ fn table() -> Vec<(&'static str, Kind)> {
         ("_POSIX_VDISABLE", Pc(libc::_PC_VDISABLE)),
         ("SYMLINK_MAX", Pc(libc::_PC_SYMLINK_MAX)),
         ("POSIX2_SYMLINKS", Pc(libc::_PC_2_SYMLINKS)),
+
+        #[cfg(not(target_os = "android"))]
         ("FILESIZEBITS", Pc(libc::_PC_FILESIZEBITS)),
+
         // compile-time limits (from the target's own C types)
         ("CHAR_BIT", Num(8)),
         ("CHAR_MIN", Num(libc::c_char::MIN as i128)),
