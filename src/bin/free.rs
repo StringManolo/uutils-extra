@@ -1,3 +1,5 @@
+// free - display amount of free and used memory (procps-ng compatible output).
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -9,25 +11,31 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Unit {
+    Default, // KiB
     Human,
     Bytes,
-    Kibibytes,
-    Mebibytes,
-    Gibibytes,
-    Tebibytes,
     Kilo,
     Mega,
     Giga,
     Tera,
+    Peta,
+    Kibi,
+    Mebi,
+    Gibi,
+    Tebi,
+    Pebi,
 }
 
 struct Options {
     unit: Unit,
+    si: bool,
     wide: bool,
     total: bool,
-    si: bool,
+    lohi: bool,
+    line: bool,
+    committed: bool,
     seconds: Option<f64>,
-    count: Option<usize>,
+    count: Option<u64>,
 }
 
 #[derive(Default)]
@@ -37,446 +45,357 @@ struct Memory {
     free: u64,
     shared: u64,
     buffers: u64,
-    cache: u64,
+    cache: u64, // Cached + SReclaimable
     available: u64,
+    low_total: u64,
+    low_free: u64,
+    high_total: u64,
+    high_free: u64,
     swap_total: u64,
     swap_used: u64,
     swap_free: u64,
+    commit_limit: u64,
+    committed: u64,
 }
 
-fn read_meminfo() -> Result<HashMap<String, u64>, String> {
-    let content = fs::read_to_string("/proc/meminfo")
-        .map_err(|e| format!("cannot read /proc/meminfo: {}", e))?;
+fn die(msg: &str) -> ! {
+    eprintln!("free: {}", msg);
+    process::exit(1);
+}
 
-    let mut values = HashMap::new();
+fn usage_error(msg: &str) -> ! {
+    eprintln!("free: {}", msg);
+    eprintln!("Try 'free --help' for more information.");
+    process::exit(1);
+}
 
+fn read_memory() -> Memory {
+    let content = fs::read_to_string("/proc/meminfo").unwrap_or_else(|e| die(&format!("can't read /proc/meminfo: {}", e)));
+    let mut v: HashMap<&str, u64> = HashMap::new();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-
-        let key = match parts.next() {
-            Some(k) => k.trim_end_matches(':'),
-            None => continue,
-        };
-
-        let value = match parts.next().and_then(|v| v.parse::<u64>().ok()) {
-            Some(v) => v,
-            None => continue,
-        };
-
-        // Linux reports these values in KiB.
-        values.insert(key.to_string(), value.saturating_mul(1024));
-    }
-
-    Ok(values)
-}
-
-fn get(values: &HashMap<String, u64>, key: &str) -> u64 {
-    *values.get(key).unwrap_or(&0)
-}
-
-fn read_swap_total() -> u64 {
-    let content = match fs::read_to_string("/proc/swaps") {
-        Ok(c) => c,
-        Err(_) => return 0,
-    };
-
-    let mut total = 0u64;
-
-    for line in content.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-
-        if fields.len() >= 3 {
-            if let Ok(kib) = fields[2].parse::<u64>() {
-                total = total.saturating_add(kib.saturating_mul(1024));
+        if let (Some(k), Some(n)) = (parts.next(), parts.next()) {
+            if let Ok(n) = n.parse::<u64>() {
+                let mult = if parts.next() == Some("kB") { 1024 } else { 1 };
+                v.insert(k.trim_end_matches(':'), n.saturating_mul(mult));
             }
         }
     }
-
-    total
-}
-
-fn read_memory() -> Result<Memory, String> {
-    let values = read_meminfo()?;
-
-    let total = get(&values, "MemTotal");
-    let free = get(&values, "MemFree");
-
-    let buffers = get(&values, "Buffers");
-    let cached = get(&values, "Cached");
-    let reclaimable = get(&values, "SReclaimable");
-    let shmem = get(&values, "Shmem");
-
-    let available = values
-        .get("MemAvailable")
-        .copied()
-        .unwrap_or_else(|| {
-            free.saturating_add(buffers)
-                .saturating_add(cached)
-                .saturating_add(reclaimable)
-                .saturating_sub(shmem)
-        });
-
-    let cache = cached
-        .saturating_add(reclaimable)
-        .saturating_sub(shmem);
-
-    let swap_total = get(&values, "SwapTotal");
-    let swap_free = get(&values, "SwapFree");
-
-    Ok(Memory {
-        total,
-        used: total.saturating_sub(available),
-        free,
-        shared: shmem,
-        buffers,
-        cache,
-        available,
-        swap_total,
-        swap_used: swap_total.saturating_sub(swap_free),
-        swap_free,
-    })
-}
-
-fn divisor(options: &Options) -> f64 {
-    match options.unit {
-        Unit::Bytes => 1.0,
-        Unit::Kibibytes => 1024.0,
-        Unit::Mebibytes => 1024.0 * 1024.0,
-        Unit::Gibibytes => 1024.0 * 1024.0 * 1024.0,
-        Unit::Tebibytes => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        Unit::Kilo => 1000.0,
-        Unit::Mega => 1000.0 * 1000.0,
-        Unit::Giga => 1000.0 * 1000.0 * 1000.0,
-        Unit::Tera => 1000.0 * 1000.0 * 1000.0 * 1000.0,
-        Unit::Human => {
-            if options.si { 1000.0 } else { 1024.0 }
-        }
-    }
-}
-
-fn human_value(value: u64, si: bool) -> String {
-    let base = if si { 1000.0 } else { 1024.0 };
-
-    let units = if si {
-        ["B", "kB", "MB", "GB", "TB", "PB", "EB"]
-    } else {
-        ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let g = |k: &str| v.get(k).copied().unwrap_or(0);
+    let mut m = Memory {
+        total: g("MemTotal"),
+        free: g("MemFree"),
+        shared: g("Shmem"),
+        buffers: g("Buffers"),
+        cache: g("Cached") + g("SReclaimable"),
+        available: 0,
+        swap_total: g("SwapTotal"),
+        swap_free: g("SwapFree"),
+        commit_limit: g("CommitLimit"),
+        committed: g("Committed_AS"),
+        ..Default::default()
     };
+    m.available = match v.get("MemAvailable") {
+        Some(a) => (*a).min(m.total),
+        None => m.free + m.buffers + m.cache, // kernels before 3.14
+    };
+    m.used = m.total.saturating_sub(m.available);
+    m.swap_used = m.swap_total.saturating_sub(m.swap_free);
+    m.low_total = if v.contains_key("LowTotal") { g("LowTotal") } else { m.total };
+    m.low_free = if v.contains_key("LowFree") { g("LowFree") } else { m.free };
+    m.high_total = g("HighTotal");
+    m.high_free = g("HighFree");
+    m
+}
 
-    let mut number = value as f64;
-    let mut index = 0usize;
-
-    while number >= base && index < units.len() - 1 {
-        number /= base;
-        index += 1;
+fn divisor(o: &Options) -> u64 {
+    match o.unit {
+        Unit::Default | Unit::Kibi => 1 << 10,
+        Unit::Bytes => 1,
+        Unit::Kilo => 1000,
+        Unit::Mega => 1000 * 1000,
+        Unit::Giga => 1000 * 1000 * 1000,
+        Unit::Tera => 1000u64.pow(4),
+        Unit::Peta => 1000u64.pow(5),
+        Unit::Mebi => 1 << 20,
+        Unit::Gibi => 1 << 30,
+        Unit::Tebi => 1 << 40,
+        Unit::Pebi => 1 << 50,
+        Unit::Human => 1,
     }
+}
 
-    if index == 0 {
-        format!("{:.0}{}", number, units[index])
-    } else if number >= 100.0 {
-        format!("{:.0}{}", number, units[index])
-    } else if number >= 10.0 {
-        format!("{:.1}{}", number, units[index])
+fn human(value: u64, si: bool) -> String {
+    let base: f64 = if si { 1000.0 } else { 1024.0 };
+    let suffix: [&str; 7] = if si {
+        ["B", "k", "M", "G", "T", "P", "E"]
     } else {
-        format!("{:.2}{}", number, units[index])
+        ["B", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"]
+    };
+    let mut n = value as f64;
+    let mut i = 0;
+    while n >= base && i < suffix.len() - 1 {
+        n /= base;
+        i += 1;
     }
-}
-
-fn format_value(value: u64, options: &Options) -> String {
-    if options.unit == Unit::Human {
-        return human_value(value, options.si);
-    }
-
-    format!("{:.0}", value as f64 / divisor(options))
-}
-
-fn unit_label(options: &Options) -> &'static str {
-    match options.unit {
-        Unit::Human => "",
-        Unit::Bytes => "bytes",
-        Unit::Kibibytes => "KiB",
-        Unit::Mebibytes => "MiB",
-        Unit::Gibibytes => "GiB",
-        Unit::Tebibytes => "TiB",
-        Unit::Kilo => "kB",
-        Unit::Mega => "MB",
-        Unit::Giga => "GB",
-        Unit::Tera => "TB",
-    }
-}
-
-fn print_row(name: &str, values: &[u64], options: &Options) {
-    print!("{:<12}", name);
-
-    for value in values {
-        print!("{:>12}", format_value(*value, options));
-    }
-
-    println!();
-}
-
-fn print_memory(memory: &Memory, options: &Options) {
-    let label = unit_label(options);
-
-    if !label.is_empty() {
-        println!("             ({}):", label);
-    }
-
-    if options.wide {
-        println!(
-            "{:<12}{:>12}{:>12}{:>12}{:>12}{:>12}{:>12}",
-            "",
-            "total",
-            "used",
-            "free",
-            "shared",
-            "buffers",
-            "cache"
-        );
-
-        print_row(
-            "Mem:",
-            &[
-                memory.total,
-                memory.used,
-                memory.free,
-                memory.shared,
-                memory.buffers,
-                memory.cache,
-            ],
-            options,
-        );
+    if i > 0 && n < 10.0 {
+        format!("{:.1}{}", n, suffix[i])
     } else {
-        println!(
-            "{:<12}{:>12}{:>12}{:>12}{:>12}{:>12}{:>12}",
-            "",
-            "total",
-            "used",
-            "free",
-            "shared",
-            "buff/cache",
-            "available"
-        );
-
-        print_row(
-            "Mem:",
-            &[
-                memory.total,
-                memory.used,
-                memory.free,
-                memory.shared,
-                memory.buffers.saturating_add(memory.cache),
-                memory.available,
-            ],
-            options,
-        );
+        format!("{:.0}{}", n, suffix[i])
     }
+}
 
-    print_row(
-        "Swap:",
-        &[
-            memory.swap_total,
-            memory.swap_used,
-            memory.swap_free,
-        ],
-        options,
-    );
+fn fmt(value: u64, o: &Options) -> String {
+    if o.unit == Unit::Human {
+        human(value, o.si)
+    } else {
+        (value / divisor(o)).to_string()
+    }
+}
 
-    if options.total {
-        println!();
+fn row(label: &str, vals: &[u64], o: &Options) {
+    let mut s = format!("{:<7}", label);
+    for (i, v) in vals.iter().enumerate() {
+        let w = if i == 0 { 13 } else { 12 };
+        s.push_str(&format!("{:>w$}", fmt(*v, o), w = w));
+    }
+    println!("{}", s);
+}
 
-        print_row(
-            "Total:",
-            &[
-                memory.total.saturating_add(memory.swap_total),
-                memory.used.saturating_add(memory.swap_used),
-                memory.free.saturating_add(memory.swap_free),
-            ],
-            options,
+fn print_memory(m: &Memory, o: &Options) {
+    if o.line {
+        println!(
+            "SwapUse {:>11} CachUse {:>11}  MemUse {:>11} MemFree {:>11} ",
+            fmt(m.swap_used, o),
+            fmt(m.buffers + m.cache, o),
+            fmt(m.used, o),
+            fmt(m.free, o)
         );
+        return;
+    }
+    let heads: &[&str] = if o.wide {
+        &["total", "used", "free", "shared", "buffers", "cache", "available"]
+    } else {
+        &["total", "used", "free", "shared", "buff/cache", "available"]
+    };
+    let mut h = format!("{:<7}", "");
+    for (i, t) in heads.iter().enumerate() {
+        h.push_str(&format!("{:>w$}", t, w = if i == 0 { 13 } else { 12 }));
+    }
+    println!("{}", h);
+    if o.wide {
+        row("Mem:", &[m.total, m.used, m.free, m.shared, m.buffers, m.cache, m.available], o);
+    } else {
+        row("Mem:", &[m.total, m.used, m.free, m.shared, m.buffers + m.cache, m.available], o);
+    }
+    if o.lohi {
+        row("Low:", &[m.low_total, m.low_total.saturating_sub(m.low_free), m.low_free], o);
+        row("High:", &[m.high_total, m.high_total.saturating_sub(m.high_free), m.high_free], o);
+    }
+    row("Swap:", &[m.swap_total, m.swap_used, m.swap_free], o);
+    if o.total {
+        row("Total:", &[m.total + m.swap_total, m.used + m.swap_used, m.free + m.swap_free], o);
+    }
+    if o.committed {
+        row("Comm:", &[m.commit_limit, m.committed, m.commit_limit.saturating_sub(m.committed)], o);
     }
 }
 
 fn print_help() {
     println!(
-        "free {}
-
-Usage: free [OPTION...]
-
-Display amount of free and used memory in the system.
+        "
+Usage:
+ free [options]
 
 Options:
-  -b, --bytes       Display output in bytes
-  -k, --kibi        Display output in kibibytes (default)
-  -m, --mebi        Display output in mebibytes
-  -g, --gibi        Display output in gibibytes
-      --tebi        Display output in tebibytes
-      --kilo        Display output in kilobytes
-      --mega        Display output in megabytes
-      --giga        Display output in gigabytes
-      --tera        Display output in terabytes
-  -h, --human       Human-readable output
-      --si          Use powers of 1000 instead of 1024
-  -w, --wide        Wide output
-  -t, --total       Show total memory and swap
-  -s, --seconds N   Repeat every N seconds
-  -c, --count N     Repeat N times
-  -V, --version     Display version
-      --help        Display this help",
-        VERSION
+ -b, --bytes         show output in bytes
+     --kilo          show output in kilobytes
+     --mega          show output in megabytes
+     --giga          show output in gigabytes
+     --tera          show output in terabytes
+     --peta          show output in petabytes
+ -k, --kibi          show output in kibibytes
+ -m, --mebi          show output in mebibytes
+ -g, --gibi          show output in gibibytes
+     --tebi          show output in tebibytes
+     --pebi          show output in pebibytes
+ -h, --human         show human-readable output
+     --si            use powers of 1000 not 1024
+ -l, --lohi          show detailed low and high memory statistics
+ -L, --line          show output on a single line
+ -t, --total         show total for RAM + swap
+ -v, --committed     show committed memory and commit limit
+ -s N, --seconds N   repeat printing every N seconds
+ -c N, --count N     repeat printing N times, then exit
+ -w, --wide          wide output
+
+     --help     display this help and exit
+ -V, --version  output version information and exit
+
+For more details see free(1)."
     );
 }
 
-fn parse_positive_f64(value: &str, name: &str) -> Result<f64, String> {
-    let number = value
-        .parse::<f64>()
-        .map_err(|_| format!("invalid {}: {}", name, value))?;
-
-    if !number.is_finite() || number <= 0.0 {
-        return Err(format!("{} must be greater than zero", name));
-    }
-
-    Ok(number)
-}
-
-fn parse_args() -> Result<Options, String> {
-    let mut options = Options {
-        unit: Unit::Kibibytes,
+fn parse_args() -> Options {
+    let mut o = Options {
+        unit: Unit::Default,
+        si: false,
         wide: false,
         total: false,
-        si: false,
+        lohi: false,
+        line: false,
+        committed: false,
         seconds: None,
         count: None,
     };
-
-    let mut args = env::args().skip(1);
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-b" | "--bytes" => options.unit = Unit::Bytes,
-            "-k" | "--kibi" => options.unit = Unit::Kibibytes,
-            "-m" | "--mebi" => options.unit = Unit::Mebibytes,
-            "-g" | "--gibi" => options.unit = Unit::Gibibytes,
-            "--tebi" => options.unit = Unit::Tebibytes,
-
-            "--kilo" => options.unit = Unit::Kilo,
-            "--mega" => options.unit = Unit::Mega,
-            "--giga" => options.unit = Unit::Giga,
-            "--tera" => options.unit = Unit::Tera,
-
-            "-h" | "--human" => options.unit = Unit::Human,
-            "--si" => options.si = true,
-            "-w" | "--wide" => options.wide = true,
-            "-t" | "--total" => options.total = true,
-
-            "-s" | "--seconds" => {
-                let value = args.next()
-                    .ok_or("--seconds requires a number")?;
-
-                options.seconds = Some(
-                    parse_positive_f64(&value, "interval")?
-                );
-            }
-
-            "-c" | "--count" => {
-                let value = args.next()
-                    .ok_or("--count requires a number")?;
-
-                let count = value.parse::<usize>()
-                    .map_err(|_| format!("invalid count: {}", value))?;
-
-                if count == 0 {
-                    return Err("count must be greater than zero".into());
-                }
-
-                options.count = Some(count);
-            }
-
-            "-V" | "--version" => {
-                println!("free {}", VERSION);
-                process::exit(0);
-            }
-
-            "--help" => {
-                print_help();
-                process::exit(0);
-            }
-
-            _ if arg.starts_with("--seconds=") => {
-                let value = &arg["--seconds=".len()..];
-
-                options.seconds = Some(
-                    parse_positive_f64(value, "interval")?
-                );
-            }
-
-            _ if arg.starts_with("--count=") => {
-                let value = &arg["--count=".len()..];
-
-                let count = value.parse::<usize>()
-                    .map_err(|_| format!("invalid count: {}", value))?;
-
-                if count == 0 {
-                    return Err("count must be greater than zero".into());
-                }
-
-                options.count = Some(count);
-            }
-
-            _ if arg.starts_with('-') => {
-                return Err(format!("unsupported option: {}", arg));
-            }
-
-            _ => {
-                return Err(format!("unexpected argument: {}", arg));
-            }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut unit_set = false;
+    let mut set_unit = |o: &mut Options, u: Unit| {
+        if unit_set && o.unit != u {
+            die("Multiple unit options don't make sense.");
         }
+        unit_set = true;
+        o.unit = u;
+    };
+    let secs = |v: &str| -> f64 {
+        match v.parse::<f64>() {
+            Ok(n) if n.is_finite() && n > 0.0 => n,
+            _ => die(&format!("seconds argument `{}' failed", v)),
+        }
+    };
+    let cnt = |v: &str| -> u64 {
+        match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => die(&format!("failed to parse count argument: '{}'", v)),
+        }
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let take = |i: &mut usize| -> String {
+                match &val {
+                    Some(v) => v.clone(),
+                    None => {
+                        *i += 1;
+                        args.get(*i - 1).cloned().unwrap_or_else(|| usage_error(&format!("option '--{}' requires an argument", name)))
+                    }
+                }
+            };
+            match name {
+                "bytes" => set_unit(&mut o, Unit::Bytes),
+                "kilo" => set_unit(&mut o, Unit::Kilo),
+                "mega" => set_unit(&mut o, Unit::Mega),
+                "giga" => set_unit(&mut o, Unit::Giga),
+                "tera" => set_unit(&mut o, Unit::Tera),
+                "peta" => set_unit(&mut o, Unit::Peta),
+                "kibi" => set_unit(&mut o, Unit::Kibi),
+                "mebi" => set_unit(&mut o, Unit::Mebi),
+                "gibi" => set_unit(&mut o, Unit::Gibi),
+                "tebi" => set_unit(&mut o, Unit::Tebi),
+                "pebi" => set_unit(&mut o, Unit::Pebi),
+                "human" => set_unit(&mut o, Unit::Human),
+                "si" => o.si = true,
+                "lohi" => o.lohi = true,
+                "line" => o.line = true,
+                "total" => o.total = true,
+                "committed" => o.committed = true,
+                "wide" => o.wide = true,
+                "seconds" => o.seconds = Some(secs(&take(&mut i))),
+                "count" => o.count = Some(cnt(&take(&mut i))),
+                "help" => {
+                    print_help();
+                    process::exit(0);
+                }
+                "version" => {
+                    println!("free (uutils-extra) {}", VERSION);
+                    process::exit(0);
+                }
+                _ => usage_error(&format!("unrecognized option '--{}'", name)),
+            }
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                let c = chars[j];
+                j += 1;
+                match c {
+                    'b' => set_unit(&mut o, Unit::Bytes),
+                    'k' => set_unit(&mut o, Unit::Kibi),
+                    'm' => set_unit(&mut o, Unit::Mebi),
+                    'g' => set_unit(&mut o, Unit::Gibi),
+                    'h' => set_unit(&mut o, Unit::Human),
+                    'l' => o.lohi = true,
+                    'L' => o.line = true,
+                    't' => o.total = true,
+                    'v' => o.committed = true,
+                    'w' => o.wide = true,
+                    'V' => {
+                        println!("free (uutils-extra) {}", VERSION);
+                        process::exit(0);
+                    }
+                    's' | 'c' => {
+                        let rest: String = chars[j..].iter().collect();
+                        j = chars.len();
+                        let v = if !rest.is_empty() {
+                            rest
+                        } else {
+                            i += 1;
+                            args.get(i - 1).cloned().unwrap_or_else(|| usage_error(&format!("option requires an argument -- '{}'", c)))
+                        };
+                        if c == 's' {
+                            o.seconds = Some(secs(&v));
+                        } else {
+                            o.count = Some(cnt(&v));
+                        }
+                    }
+                    _ => usage_error(&format!("invalid option -- '{}'", c)),
+                }
+            }
+            continue;
+        }
+        usage_error(&format!("unrecognized argument '{}'", a));
     }
-
-    Ok(options)
+    o
 }
 
 pub fn main() {
-    let options = match parse_args() {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("free: {}", e);
-            eprintln!("Try 'free --help' for more information.");
-            process::exit(2);
+    // behave like C tools when the reader of our output goes away (e.g. `| head`)
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let o = parse_args();
+    let delay = Duration::from_secs_f64(o.seconds.unwrap_or(1.0));
+    let repeat = o.seconds.is_some() || o.count.is_some();
+    let mut n: u64 = 0;
+    loop {
+        print_memory(&read_memory(), &o);
+        n += 1;
+        if !repeat || o.count.map(|c| n >= c).unwrap_or(false) {
+            break;
         }
-    };
+        println!();
+        thread::sleep(delay);
+    }
+}
 
-    // -c without -s defaults to one second.
-    // -s without -c repeats indefinitely.
-    let interval = options.seconds.unwrap_or(
-        if options.count.is_some() { 1.0 } else { 0.0 }
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let count = options.count.unwrap_or(
-        if options.seconds.is_some() {
-            usize::MAX
-        } else {
-            1
-        }
-    );
-
-    for iteration in 0..count {
-        let memory = match read_memory() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("free: {}", e);
-                process::exit(1);
-            }
-        };
-
-        if iteration > 0 {
-            println!();
-        }
-
-        print_memory(&memory, &options);
-
-        if iteration + 1 < count && interval > 0.0 {
-            thread::sleep(Duration::from_secs_f64(interval));
-        }
+    #[test]
+    fn human_formatting() {
+        assert_eq!(human(0, false), "0B");
+        assert_eq!(human(3_500_000_000, false), "3.3Gi");
+        assert_eq!(human(333 * 1024 * 1024, false), "333Mi");
+        assert_eq!(human(4_190_000_000, true), "4.2G");
+        assert_eq!(human(1000 * 1024 * 1024, false), "1000Mi");
     }
 }

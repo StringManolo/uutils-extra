@@ -29,6 +29,14 @@ fn process_exists(pid: i32) -> Result<bool, std::io::Error> {
     let result = unsafe { libc::kill(pid, 0) };
 
     if result == 0 {
+        // a zombie has already exited; it only lingers until its parent reaps it
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            if let Some(close) = stat.rfind(')') {
+                if stat[close + 1..].trim_start().starts_with('Z') {
+                    return Ok(false);
+                }
+            }
+        }
         return Ok(true);
     }
 
@@ -242,11 +250,11 @@ mod tests {
 
     #[test]
     fn current_process_exists() {
-        assert_eq!(process_exists(std::process::id() as i32), Ok(true));
+        assert!(process_exists(std::process::id() as i32).unwrap());
     }
 
     #[test]
     fn invalid_pid_does_not_exist() {
-        assert_eq!(process_exists(0), Ok(false));
+        assert!(!process_exists(i32::MAX).unwrap());
     }
 }

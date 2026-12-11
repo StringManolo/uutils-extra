@@ -15,7 +15,7 @@ It focuses on portability, low resource usage and support for a wide range of Li
 
 ## Available Utilities
 
-`clear`, `command`, `dmesg`, `file`, `find`, `getconf`, `grep`, `ldd`, `pgrep`, `pkill`, `ps`, `sed`, `wait`, `which`, `who`, `free`, `kvi`.
+`clear`, `command`, `dmesg`, `file`, `find`, `getconf`, `grep`, `ldd`, `pgrep`, `pkill`, `ps`, `sed`, `wait`, `which`, `who`, `free`, `kvi`, `tar`, `xxd`, `pidof`, `killall`, `watch`.
 
 > kvi is a vi/vim like text editor
 

@@ -15,12 +15,18 @@ struct Options {
     decompress: bool,
     separator: String,
     files: Vec<String>,
+    no_pad: bool,
+    print0: bool,
+    error_exit: bool,
+    special_files: bool,
+    extension: bool,
 }
 
 struct FileInfo {
     description: String,
     mime: String,
     charset: Option<String>,
+    error: bool, // the description is an error message, printed as-is even with --mime
 }
 
 impl FileInfo {
@@ -29,7 +35,12 @@ impl FileInfo {
             description: description.to_string(),
             mime: mime.to_string(),
             charset: None,
+            error: false,
         }
+    }
+
+    fn error(description: String) -> Self {
+        Self { description, mime: "application/x-not-readable".into(), charset: None, error: true }
     }
 
     fn text(description: &str, charset: &str) -> Self {
@@ -37,6 +48,7 @@ impl FileInfo {
             description: description.to_string(),
             mime: "text/plain".into(),
             charset: Some(charset.into()),
+            error: false,
         }
     }
 
@@ -145,61 +157,194 @@ fn detect_text(data: &[u8]) -> FileInfo {
     FileInfo::new("data", "application/octet-stream")
 }
 
-fn detect_elf(data: &[u8]) -> FileInfo {
-    if data.len() < 20 {
-        return FileInfo::new("ELF executable", "application/x-elf");
+fn elf_machine(m: u16, flags: u32, class64: bool) -> String {
+    match m {
+        2 => "SPARC".into(),
+        3 => "Intel 80386".into(),
+        4 => "Motorola m68k, 68020".into(),
+        8 => "MIPS".into(),
+        15 => "PA-RISC".into(),
+        18 => "Sun SPARC32+".into(),
+        20 => "PowerPC or cisco 4500".into(),
+        21 => "64-bit PowerPC or cisco 7500".into(),
+        22 => "IBM S/390".into(),
+        40 => {
+            let abi = flags >> 24;
+            if abi != 0 {
+                format!("ARM, EABI{}", abi)
+            } else {
+                "ARM".into()
+            }
+        }
+        42 => "Renesas SH".into(),
+        43 => "SPARC V9".into(),
+        50 => "IA-64".into(),
+        62 => "x86-64".into(),
+        183 => "ARM aarch64".into(),
+        243 => "UCB RISC-V".into(),
+        258 => "LoongArch".into(),
+        _ => {
+            let _ = class64;
+            format!("*unknown arch 0x{:x}*", m)
+        }
     }
+}
 
-    let class = match data[4] {
-        1 => "32-bit",
-        2 => "64-bit",
-        _ => "unknown-class",
+fn note_desc(data: &[u8], big: bool, off: usize, size: usize) -> Option<(u32, Vec<u8>)> {
+    let end = off.checked_add(size)?;
+    let b = data.get(off..end)?;
+    if b.len() < 12 {
+        return None;
+    }
+    let rd = |o: usize| -> u32 {
+        let a = [b[o], b[o + 1], b[o + 2], b[o + 3]];
+        if big {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        }
     };
+    let (namesz, descsz, typ) = (rd(0) as usize, rd(4) as usize, rd(8));
+    let ds = 12 + ((namesz + 3) & !3);
+    Some((typ, b.get(ds..ds + descsz)?.to_vec()))
+}
 
-    let endian = match data[5] {
-        1 => "LSB",
-        2 => "MSB",
-        _ => "unknown-endian",
+fn detect_elf(data: &[u8]) -> FileInfo {
+    use goblin::elf::header::{ET_CORE, ET_DYN, ET_EXEC, ET_REL};
+    use goblin::elf::program_header::{PT_DYNAMIC, PT_INTERP};
+    let elf = match goblin::elf::Elf::parse(data) {
+        Ok(e) => e,
+        Err(_) => return FileInfo::new("ELF executable", "application/x-elf"),
     };
-
-    let object_type = match data[16] {
-        1 => "relocatable",
-        2 => "executable",
-        3 => "shared object",
-        4 => "core file",
-        _ => "object",
+    let h = &elf.header;
+    let class64 = elf.is_64;
+    let big = !elf.little_endian;
+    let mut parts: Vec<String> = vec![format!(
+        "ELF {}-bit {}",
+        if class64 { 64 } else { 32 },
+        if big { "MSB" } else { "LSB" }
+    )];
+    let has_interp = elf.program_headers.iter().any(|p| p.p_type == PT_INTERP);
+    let has_dynamic = elf.program_headers.iter().any(|p| p.p_type == PT_DYNAMIC);
+    let pie_flag = elf.dynamic.as_ref().map(|d| d.info.flags_1 & 0x0800_0000 != 0).unwrap_or(false);
+    let (kind, mime) = match h.e_type {
+        ET_REL => ("relocatable", "application/x-object"),
+        ET_EXEC => ("executable", "application/x-executable"),
+        ET_DYN if pie_flag => ("pie executable", "application/x-pie-executable"),
+        ET_DYN => ("shared object", "application/x-sharedlib"),
+        ET_CORE => ("core file", "application/x-coredump"),
+        _ => ("object", "application/x-elf"),
     };
-
-    let machine = match data[5] {
-        1 => match u16::from_le_bytes([data[18], data[19]]) {
-            3 => "Intel 80386",
-            8 => "MIPS",
-            20 => "PowerPC",
-            21 => "PowerPC64",
-            40 => "ARM",
-            62 => "x86-64",
-            183 => "AArch64",
-            243 => "RISC-V",
-            _ => "unknown architecture",
-        },
-        2 => match u16::from_be_bytes([data[18], data[19]]) {
-            3 => "Intel 80386",
-            8 => "MIPS",
-            20 => "PowerPC",
-            21 => "PowerPC64",
-            40 => "ARM",
-            62 => "x86-64",
-            183 => "AArch64",
-            243 => "RISC-V",
-            _ => "unknown architecture",
-        },
-        _ => "unknown architecture",
+    let first = parts.pop().unwrap();
+    parts.push(format!("{} {}", first, kind));
+    parts.push(elf_machine(h.e_machine, h.e_flags, class64));
+    let abi = match h.e_ident[7] {
+        0 => "SYSV",
+        1 => "HP-UX",
+        2 => "NetBSD",
+        3 => "GNU/Linux",
+        6 => "Solaris",
+        9 => "FreeBSD",
+        12 => "OpenBSD",
+        _ => "SYSV",
     };
-
-    FileInfo::new(
-        &format!("ELF {}, {}, {}, {}", class, endian, object_type, machine),
-        "application/x-elf",
-    )
+    let ver = if h.e_machine == 40 && (h.e_flags >> 24) != 0 {
+        format!("version {} ({})", h.e_version, abi)
+    } else {
+        format!("version {} ({})", h.e_version, abi)
+    };
+    // "ARM, EABI5 version 1 (SYSV)" has no comma before "version"
+    if h.e_machine == 40 && (h.e_flags >> 24) != 0 {
+        let last = parts.pop().unwrap();
+        parts.push(format!("{} {}", last, ver));
+    } else {
+        parts.push(ver);
+    }
+    let mut build_id = None;
+    let mut abi_tag = None;
+    let mut has_symtab = false;
+    let mut has_debug = false;
+    for sh in &elf.section_headers {
+        let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("");
+        if sh.sh_type == goblin::elf::section_header::SHT_SYMTAB {
+            has_symtab = true;
+        }
+        if name == ".debug_info" {
+            has_debug = true;
+        }
+        if sh.sh_type == goblin::elf::section_header::SHT_NOTE {
+            if let Some((t, desc)) = note_desc(data, big, sh.sh_offset as usize, sh.sh_size as usize) {
+                if name == ".note.gnu.build-id" && t == 3 {
+                    build_id = Some(desc);
+                } else if name == ".note.ABI-tag" && t == 1 && desc.len() >= 16 {
+                    abi_tag = Some(desc);
+                }
+            }
+        }
+    }
+    if build_id.is_none() || abi_tag.is_none() {
+        // no (usable) section headers: look in the PT_NOTE segments
+        for ph in elf.program_headers.iter().filter(|p| p.p_type == goblin::elf::program_header::PT_NOTE) {
+            if let Some((t, desc)) = note_desc(data, big, ph.p_offset as usize, ph.p_filesz as usize) {
+                if t == 3 && build_id.is_none() {
+                    build_id = Some(desc);
+                } else if t == 1 && abi_tag.is_none() && desc.len() >= 16 {
+                    abi_tag = Some(desc);
+                }
+            }
+        }
+    }
+    if matches!(h.e_type, ET_EXEC | ET_DYN) {
+        if has_interp {
+            let interp = elf.interpreter.unwrap_or("");
+            parts.push("dynamically linked".into());
+            parts.push(format!("interpreter {}", interp));
+        } else if h.e_type == ET_DYN && pie_flag && has_dynamic {
+            parts.push("static-pie linked".into());
+        } else if has_dynamic {
+            parts.push("dynamically linked".into());
+        } else {
+            parts.push("statically linked".into());
+        }
+    }
+    if let Some(id) = build_id {
+        let hex: String = id.iter().map(|b| format!("{:02x}", b)).collect();
+        let algo = match id.len() {
+            20 => "sha1",
+            16 => "md5/uuid",
+            _ => "",
+        };
+        parts.push(if algo.is_empty() { format!("BuildID={}", hex) } else { format!("BuildID[{}]={}", algo, hex) });
+    }
+    if let Some(d) = abi_tag {
+        let rd = |o: usize| -> u32 {
+            let a = [d[o], d[o + 1], d[o + 2], d[o + 3]];
+            if big {
+                u32::from_be_bytes(a)
+            } else {
+                u32::from_le_bytes(a)
+            }
+        };
+        let os = match rd(0) {
+            0 => "GNU/Linux",
+            1 => "GNU/Hurd",
+            2 => "Solaris",
+            3 => "FreeBSD",
+            _ => "unknown OS",
+        };
+        parts.push(format!("for {} {}.{}.{}", os, rd(4), rd(8), rd(12)));
+    }
+    if h.e_type != ET_CORE {
+        let mut tail = String::new();
+        if has_debug {
+            tail.push_str("with debug_info, ");
+        }
+        tail.push_str(if has_symtab { "not stripped" } else { "stripped" });
+        parts.push(tail);
+    }
+    let mut info = FileInfo::new(&parts.join(", "), mime);
+    info.charset = Some("binary".into());
+    info
 }
 
 fn detect_image(data: &[u8]) -> Option<FileInfo> {
@@ -503,6 +648,9 @@ fn detect_database(data: &[u8]) -> Option<FileInfo> {
 }
 
 fn detect_content(data: &[u8]) -> FileInfo {
+    if data.starts_with(b"!<arch>\n") {
+        return FileInfo::new("current ar archive", "application/x-archive");
+    }
     if data.is_empty() {
         return FileInfo::new("empty", "inode/x-empty");
     }
@@ -534,6 +682,14 @@ fn detect_content(data: &[u8]) -> FileInfo {
     detect_text(data)
 }
 
+fn os_error(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
 fn detect_path(path: &Path, dereference: bool) -> FileInfo {
     let metadata = if dereference {
         fs::metadata(path)
@@ -544,10 +700,7 @@ fn detect_path(path: &Path, dereference: bool) -> FileInfo {
     let metadata = match metadata {
         Ok(m) => m,
         Err(e) => {
-            return FileInfo::new(
-                &format!("cannot open: {}", e),
-                "application/x-not-found",
-            );
+            return FileInfo::error(format!("cannot open `{}' ({})", path.display(), os_error(&e)));
         }
     };
 
@@ -559,8 +712,9 @@ fn detect_path(path: &Path, dereference: bool) -> FileInfo {
             Err(_) => "?".into(),
         };
 
+        let broken = fs::metadata(path).is_err();
         return FileInfo::new(
-            &format!("symbolic link to {}", target),
+            &format!("{}symbolic link to {}", if broken { "broken " } else { "" }, target),
             "inode/symlink",
         );
     }
@@ -581,12 +735,16 @@ fn detect_path(path: &Path, dereference: bool) -> FileInfo {
             return FileInfo::new("socket", "inode/socket");
         }
 
-        if kind.is_block_device() {
-            return FileInfo::new("block special", "inode/blockdevice");
-        }
-
-        if kind.is_char_device() {
-            return FileInfo::new("character special", "inode/chardevice");
+        if kind.is_block_device() || kind.is_char_device() {
+            use std::os::unix::fs::MetadataExt;
+            let dev = metadata.rdev();
+            let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+            let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+            return if kind.is_block_device() {
+                FileInfo::new(&format!("block special ({}/{})", major, minor), "inode/blockdevice")
+            } else {
+                FileInfo::new(&format!("character special ({}/{})", major, minor), "inode/chardevice")
+            };
         }
     }
 
@@ -595,21 +753,23 @@ fn detect_path(path: &Path, dereference: bool) -> FileInfo {
     }
 
     match read_limited(path) {
-        Ok(data) => detect_content(&data),
-        Err(e) => FileInfo::new(
-            &format!("cannot read: {}", e),
-            "application/x-not-readable",
-        ),
+        Ok(mut data) => {
+            // ELF section headers live at the end of the file: read all of it
+            if data.starts_with(b"\x7fELF") && metadata.len() as usize > data.len() && metadata.len() < (1 << 29) {
+                if let Ok(full) = fs::read(path) {
+                    data = full;
+                }
+            }
+            detect_content(&data)
+        }
+        Err(e) => FileInfo::error(format!("cannot open `{}' ({})", path.display(), os_error(&e))),
     }
 }
 
 fn detect_stdin() -> FileInfo {
     match read_stdin() {
         Ok(data) => detect_content(&data),
-        Err(e) => FileInfo::new(
-            &format!("cannot read standard input: {}", e),
-            "application/x-not-readable",
-        ),
+        Err(e) => FileInfo::error(format!("cannot read standard input ({})", os_error(&e))),
     }
 }
 
@@ -630,6 +790,12 @@ Options:
   -z, --uncompress        Try to look inside compressed files
   -F, --separator STR    Use STR as separator instead of ': '
   -N, --no-pad            Do not pad filenames
+  -0, --print0            Output a null character after the filename
+  -f, --files-from FILE   Read the filenames to be examined from FILE
+  -E                      Exit with an error status when a file cannot be read
+  -s, --special-files     Accepted for compatibility
+  -k, --keep-going, -n, -r, -p, -l, -m, -e, -P
+                          Accepted for compatibility (short options can be combined: -bi)
       --help              Display this help
       --version           Display version
 
@@ -648,88 +814,150 @@ Examples:
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options {
-        separator: ": ".into(),
-        ..Default::default()
+    let mut options = Options { separator: ":".into(), ..Default::default() };
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut i = 0;
+    let mut parsing_options = true;
+    let mut files_from: Vec<String> = Vec::new();
+    let mut custom_sep = false;
+
+    let read_list = |path: &str| -> Result<Vec<String>, String> {
+        let text = if path == "-" {
+            let mut s = String::new();
+            io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+            s
+        } else {
+            fs::read_to_string(path).map_err(|e| format!("cannot open `{}' ({})", path, os_error(&e)))?
+        };
+        Ok(text.lines().filter(|l| !l.is_empty()).map(String::from).collect())
     };
 
-    let mut args = env::args().skip(1);
-    let mut parsing_options = true;
-
-    while let Some(arg) = args.next() {
-        if parsing_options && arg == "--" {
+    while i < args.len() {
+        let arg = args[i].clone();
+        i += 1;
+        if !parsing_options || arg == "-" || !arg.starts_with('-') {
+            options.files.push(arg);
+            continue;
+        }
+        if arg == "--" {
             parsing_options = false;
             continue;
         }
-
-        if parsing_options {
-            match arg.as_str() {
-                "-b" | "--brief" => options.brief = true,
-
-                "-i" | "--mime" => {
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let take = |i: &mut usize| -> Result<String, String> {
+                match &inline {
+                    Some(v) => Ok(v.clone()),
+                    None => {
+                        *i += 1;
+                        args.get(*i - 1).cloned().ok_or_else(|| format!("option '--{}' requires an argument", name))
+                    }
+                }
+            };
+            match name {
+                "brief" => options.brief = true,
+                "mime" => {
                     options.mime = true;
                     options.mime_type_only = false;
                 }
-
-                "--mime-type" => {
+                "mime-type" => {
                     options.mime = true;
                     options.mime_type_only = true;
                 }
-
-                "-L" | "--dereference" => {
-                    options.dereference = true;
+                "mime-encoding" => {}
+                "dereference" => options.dereference = true,
+                "no-dereference" => options.dereference = false,
+                "uncompress" => options.decompress = true,
+                "no-pad" => options.no_pad = true,
+                "print0" => options.print0 = true,
+                "keep-going" | "no-buffer" | "raw" | "preserve-date" | "no-sandbox" | "special-files-only" => {}
+                "special-files" => options.special_files = true,
+                "extension" => options.extension = true,
+                "apple" => {}
+                "separator" => {
+                    options.separator = take(&mut i)?;
+                    custom_sep = true;
                 }
-
-                "-h" | "--no-dereference" => {
-                    options.dereference = false;
+                "files-from" => files_from.extend(read_list(&take(&mut i)?)?),
+                "exclude" | "magic-file" | "parameter" | "exclude-quiet" => {
+                    take(&mut i)?;
                 }
-
-                "-z" | "--uncompress" => {
-                    options.decompress = true;
-                }
-
-                "-N" | "--no-pad" => {}
-
-                "-F" | "--separator" => {
-                    options.separator = args
-                        .next()
-                        .ok_or_else(|| format!("{} requires an argument", arg))?;
-                }
-
-                "--help" => {
+                "help" => {
                     print_help();
                     std::process::exit(0);
                 }
-
-                "-v" | "--version" => {
+                "version" => {
                     println!("file {}", VERSION);
                     std::process::exit(0);
                 }
-
-                _ if arg.starts_with("--separator=") => {
-                    options.separator = arg["--separator=".len()..].to_string();
-                }
-
-                _ if arg.starts_with('-') && arg != "-" => {
-                    return Err(format!("unsupported option: {}", arg));
-                }
-
-                _ => options.files.push(arg),
+                _ => return Err(format!("unrecognized option '--{}'", name)),
             }
-        } else {
-            options.files.push(arg);
+            continue;
+        }
+        let chars: Vec<char> = arg[1..].chars().collect();
+        let mut j = 0;
+        while j < chars.len() {
+            let c = chars[j];
+            j += 1;
+            match c {
+                'b' => options.brief = true,
+                'i' => {
+                    options.mime = true;
+                    options.mime_type_only = false;
+                }
+                'L' => options.dereference = true,
+                'h' => options.dereference = false,
+                'z' | 'Z' => options.decompress = true,
+                'N' => options.no_pad = true,
+                '0' => options.print0 = true,
+                'E' => options.error_exit = true,
+                's' => options.special_files = true,
+                'k' | 'n' | 'r' | 'p' | 'l' | 'c' | 'd' | 'S' | 'C' => {}
+                'v' => {
+                    println!("file {}", VERSION);
+                    std::process::exit(0);
+                }
+                'F' | 'f' | 'e' | 'm' | 'P' => {
+                    let rest: String = chars[j..].iter().collect();
+                    j = chars.len();
+                    let val = if !rest.is_empty() {
+                        rest
+                    } else if i < args.len() {
+                        i += 1;
+                        args[i - 1].clone()
+                    } else {
+                        return Err(format!("option requires an argument -- '{}'", c));
+                    };
+                    match c {
+                        'F' => {
+                            options.separator = val;
+                            custom_sep = true;
+                        }
+                        'f' => files_from.extend(read_list(&val)?),
+                        _ => {}
+                    }
+                }
+                _ => return Err(format!("invalid option -- '{}'", c)),
+            }
         }
     }
-
+    let _ = custom_sep;
+    // names from -f come before the ones on the command line, as in file(1)
+    files_from.append(&mut options.files);
+    options.files = files_from;
     if options.files.is_empty() {
         return Err("no file specified".into());
     }
-
     Ok(options)
 }
 
-fn print_result(name: &str, info: &FileInfo, options: &Options) {
-    let output = if options.mime {
+fn print_result(name: &str, width: usize, info: &FileInfo, options: &Options) {
+    let output = if info.error {
+        info.description.clone()
+    } else if options.mime {
         info.mime_output(options.mime_type_only)
     } else {
         info.description.clone()
@@ -737,12 +965,20 @@ fn print_result(name: &str, info: &FileInfo, options: &Options) {
 
     if options.brief {
         println!("{}", output);
+    } else if options.print0 {
+        print!("{}\0 {}\n", name, output);
     } else {
-        println!("{}{}{}", name, options.separator, output);
+        // names are padded so that the descriptions line up, like file(1)
+        let pad = if options.no_pad { 0 } else { width.saturating_sub(name.chars().count()) };
+        println!("{}{}{} {}", name, options.separator, " ".repeat(pad), output);
     }
 }
 
 pub fn main() {
+    // behave like C tools when the reader of our output goes away (e.g. `| head`)
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let options = match parse_args() {
         Ok(o) => o,
         Err(e) => {
@@ -754,6 +990,7 @@ pub fn main() {
 
     let mut stdin_consumed = false;
     let mut failed = false;
+    let width = options.files.iter().map(|f| f.chars().count()).max().unwrap_or(0);
 
     for filename in &options.files {
         let info = if filename == "-" {
@@ -770,11 +1007,12 @@ pub fn main() {
             detect_path(&PathBuf::from(filename), options.dereference)
         };
 
-        if info.description.starts_with("cannot open:")
-            || info.description.starts_with("cannot read:")
-            || info.description.starts_with("cannot read standard input:")
-        {
+        if info.error {
             failed = true;
+        }
+        let mut info = info;
+        if options.error_exit && info.error && filename != "-" && fs::symlink_metadata(filename).is_err() {
+            info.description = info.description.replacen("cannot open", "ERROR: cannot stat", 1);
         }
 
         if options.decompress
@@ -787,10 +1025,10 @@ pub fn main() {
             // La descompresión requiere un backend específico.
         }
 
-        print_result(filename, &info, &options);
+        print_result(filename, width, &info, &options);
     }
 
-    if failed {
+    if failed && options.error_exit {
         std::process::exit(1);
     }
 }

@@ -80,7 +80,15 @@ fn has_path_separator(name: &OsStr) -> bool {
     }
 }
 
-fn find_all(name: &OsStr) -> Vec<PathBuf> {
+#[derive(Default, Clone, Copy)]
+struct Cfg {
+    skip_dot: bool,
+    skip_tilde: bool,
+    show_dot: bool,
+    show_tilde: bool,
+}
+
+fn find_all(name: &OsStr, cfg: Cfg) -> Vec<PathBuf> {
     let mut found = Vec::new();
 
     // Explicit paths: ./program, /usr/bin/program, etc.
@@ -99,12 +107,37 @@ fn find_all(name: &OsStr) -> Vec<PathBuf> {
         None => return found,
     };
 
-    for directory in env::split_paths(&path_var) {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    // An empty PATH entry means the current directory (split_paths yields "" for it).
+    let raw = path_var.to_string_lossy().into_owned();
+    for entry in raw.split(':') {
+        let directory = if entry.is_empty() { PathBuf::from(".") } else { PathBuf::from(entry) };
+        let is_dot = entry.starts_with('.') || entry.is_empty();
+        if cfg.skip_dot && is_dot {
+            continue;
+        }
+        if cfg.skip_tilde && entry.starts_with('~') {
+            continue;
+        }
         for candidate in candidates(name) {
             let full_path = directory.join(candidate);
 
             if is_executable(&full_path) {
-                found.push(full_path);
+                let mut shown = full_path;
+                if cfg.show_dot && is_dot {
+                    // "./prog" rather than a path relative to the entry
+                    if let Ok(rel) = shown.strip_prefix(&directory) {
+                        shown = Path::new(".").join(rel);
+                    }
+                }
+                if cfg.show_tilde {
+                    if let Some(h) = &home {
+                        if let Ok(rel) = shown.strip_prefix(h) {
+                            shown = Path::new("~").join(rel);
+                        }
+                    }
+                }
+                found.push(shown);
             }
         }
     }
@@ -120,19 +153,33 @@ fn print_help() {
          Usage: which [OPTION]... NAME...\n\
          \n\
          Options:\n\
-           -a, --all       Print all matching executables\n\
-           -s, --silent    Suppress output\n\
-           -h, --help      Display this help\n\
-           -V, --version   Display version information",
+           -a, --all         Print all matching executables\n\
+           -s, --silent      Suppress output, only set the exit status\n\
+               --skip-dot    Skip PATH directories that start with a dot\n\
+               --skip-tilde  Skip PATH directories that start with a tilde\n\
+               --show-dot    Print a dot instead of the directory for entries starting with a dot\n\
+               --show-tilde  Print a tilde in place of $HOME\n\
+               --tty-only    Only apply the options that follow when stdout is a tty\n\
+           -i, --read-alias, --read-functions, --skip-alias, --skip-functions\n\
+                             Accepted for compatibility (a standalone binary sees no aliases)\n\
+           -h, --help        Display this help\n\
+           -V, -v, --version Display version information",
         VERSION
     );
 }
 
 pub fn main() {
+    // behave like C tools when the reader of our output goes away (e.g. `| head`)
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let mut all = false;
     let mut silent = false;
+    let mut cfg = Cfg::default();
     let mut names = Vec::new();
     let mut options = true;
+    let mut tty_only = false;
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) != 0 };
 
     for arg in env::args_os().skip(1) {
         if options {
@@ -140,36 +187,60 @@ pub fn main() {
                 options = false;
                 continue;
             }
-
-            if arg == "-a" || arg == "--all" {
-                all = true;
-                continue;
-            }
-
-            if arg == "-s" || arg == "--silent" {
-                silent = true;
-                continue;
-            }
-
-            if arg == "-h" || arg == "--help" {
-                print_help();
-                return;
-            }
-
-            if arg == "-V" || arg == "--version" {
-                println!("which {}", VERSION);
-                return;
-            }
-
             if arg == OsStr::new("-") {
                 options = false;
                 names.push(arg);
                 continue;
             }
-
-            if arg.to_string_lossy().starts_with('-') {
-                eprintln!("which: unknown option: {}", arg.to_string_lossy());
-                std::process::exit(2);
+            let text = arg.to_string_lossy().into_owned();
+            if let Some(long) = text.strip_prefix("--") {
+                // options after --tty-only only count on a terminal
+                let active = !tty_only || is_tty;
+                match long {
+                    "all" => all = true,
+                    "silent" => silent = true,
+                    "skip-dot" => cfg.skip_dot |= active,
+                    "skip-tilde" => cfg.skip_tilde |= active,
+                    "show-dot" => cfg.show_dot |= active,
+                    "show-tilde" => cfg.show_tilde |= active,
+                    "tty-only" => tty_only = true,
+                    "read-alias" | "read-functions" | "skip-alias" | "skip-functions" => {}
+                    "help" => {
+                        print_help();
+                        return;
+                    }
+                    "version" => {
+                        println!("which {}", VERSION);
+                        return;
+                    }
+                    _ => {
+                        eprintln!("which: unknown option: {}", text);
+                        std::process::exit(2);
+                    }
+                }
+                continue;
+            }
+            if text.starts_with('-') {
+                for c in text[1..].chars() {
+                    match c {
+                        'a' => all = true,
+                        's' => silent = true,
+                        'i' => {}
+                        'h' => {
+                            print_help();
+                            return;
+                        }
+                        'V' | 'v' => {
+                            println!("which {}", VERSION);
+                            return;
+                        }
+                        _ => {
+                            eprintln!("which: unknown option: -{}", c);
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                continue;
             }
         }
 
@@ -186,7 +257,7 @@ pub fn main() {
     let mut exit_code = 0;
 
     for name in names {
-        let matches = find_all(&name);
+        let matches = find_all(&name, cfg);
 
         if matches.is_empty() {
             exit_code = 1;
@@ -303,7 +374,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let results = find_all(path.as_os_str());
+        let results = find_all(path.as_os_str(), Cfg::default());
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0], path);
@@ -321,7 +392,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         }
 
-        let results = find_all(path.as_os_str());
+        let results = find_all(path.as_os_str(), Cfg::default());
 
         assert!(results.is_empty());
     }

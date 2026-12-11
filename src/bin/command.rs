@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, ExitCode};
+use std::process::Command as ProcessCommand;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -82,7 +82,7 @@ fn has_path_separator(name: &OsStr) -> bool {
 fn default_path() -> OsString {
     #[cfg(unix)]
     {
-        env::join_paths(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+        env::join_paths(["/bin", "/usr/bin", "/usr/sbin", "/sbin"])
             .unwrap_or_default()
     }
 
@@ -138,105 +138,102 @@ fn help() {
     );
 }
 
-pub fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+fn run() -> u8 {
+    let mut args = env::args_os().skip(1).peekable();
 
     let mut mode = 'x';
     let mut use_default_path = false;
-    let mut program: Option<OsString> = None;
+    let mut names: Vec<OsString> = Vec::new();
 
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("-h") | Some("--help") => {
-                help();
-                return ExitCode::SUCCESS;
-            }
-            Some("-V") => {
-                mode = 'V';
-            }
-            Some("-v") => {
-                mode = 'v';
-            }
-            Some("--version") => {
-                println!("command {}", VERSION);
-                return ExitCode::SUCCESS;
-            }
-            Some("-p") => {
-                use_default_path = true;
-            }
-            Some("--") => {
-                program = args.next();
-                break;
-            }
-            _ if arg.to_string_lossy().starts_with('-') => {
-                eprintln!("command: unknown option: {}", arg.to_string_lossy());
-                return ExitCode::from(2);
-            }
-            _ => {
-                program = Some(arg);
-                break;
+    // options (clusters such as -pv are accepted), then the command name(s)
+    while let Some(arg) = args.peek().cloned() {
+        let text = arg.to_string_lossy().into_owned();
+        if text == "--" {
+            args.next();
+            break;
+        }
+        if text == "--help" || text == "-h" {
+            help();
+            return 0;
+        }
+        if text == "--version" {
+            println!("command {}", VERSION);
+            return 0;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        args.next();
+        for c in text[1..].chars() {
+            match c {
+                'p' => use_default_path = true,
+                'v' => mode = 'v',
+                'V' => mode = 'V',
+                _ => {
+                    eprintln!("command: unknown option: -{}", c);
+                    return (2) as u8;
+                }
             }
         }
     }
+    names.extend(args.by_ref().take(if mode == 'x' { 1 } else { usize::MAX }));
 
-    let program = match program {
-        Some(p) => p,
-        None => {
-            eprintln!("command: missing command");
-            return ExitCode::from(2);
-        }
-    };
+    if names.is_empty() {
+        eprintln!("command: missing command");
+        return (2) as u8;
+    }
 
-    let path = find_program(&program, use_default_path);
-
-    match mode {
-        'v' | 'V' => {
-            match path {
+    if mode == 'v' || mode == 'V' {
+        // like bash, every name is looked up; the status is 1 if any is missing
+        let mut status = 0;
+        for program in &names {
+            match find_program(program, use_default_path) {
                 Some(path) => {
                     if mode == 'v' {
                         println!("{}", path.display());
                     } else {
-                        println!(
-                            "{} is {}",
-                            program.to_string_lossy(),
-                            path.display()
-                        );
+                        println!("{} is {}", program.to_string_lossy(), path.display());
                     }
-
-                    ExitCode::SUCCESS
                 }
                 None => {
                     if mode == 'V' {
-                        println!("{}: not found", program.to_string_lossy());
+                        eprintln!("command: {}: not found", program.to_string_lossy());
                     }
-
-                    ExitCode::from(1)
+                    status = 1;
                 }
             }
         }
-        _ => {
-            let path = match path {
-                Some(p) => p,
-                None => {
-                    eprintln!(
-                        "command: {}: not found",
-                        program.to_string_lossy()
-                    );
-                    return ExitCode::from(127);
-                }
-            };
+        return (status) as u8;
+    }
 
-            match ProcessCommand::new(path).args(args).status() {
-                Ok(status) => {
-                    ExitCode::from(
-                        status.code().unwrap_or(1).clamp(0, 255) as u8
-                    )
-                }
-                Err(error) => {
-                    eprintln!("command: {}", error);
-                    ExitCode::from(126)
-                }
-            }
+    let program = names.remove(0);
+    let path = match find_program(&program, use_default_path) {
+        Some(p) => p,
+        None => {
+            eprintln!("command: {}: not found", program.to_string_lossy());
+            return (127) as u8;
+        }
+    };
+
+    match ProcessCommand::new(path).args(args).status() {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+            (code.clamp(0, 255) as u8) as u8
+        }
+        Err(error) => {
+            eprintln!("command: {}", error);
+            (126) as u8
         }
     }
+}
+
+/// Exits with the status explicitly, so the code survives when this file is included as a
+/// module of the multicall binary (whose dispatcher ignores a returned ExitCode).
+pub fn main() {
+    // behave like C tools when the reader of our output goes away (e.g. `| head`)
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    std::process::exit(run() as i32);
 }

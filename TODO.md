@@ -2,6 +2,7 @@
 
 ### Missing/Intened/Maybe
 - curl
+- strings
 
 ### grep
 ```bash
