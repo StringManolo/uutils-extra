@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::process;
 
-const VERSION_LINE: &str = "xxd 2023-10-25 by Juergen Weigert et al. (uutils-extra)";
+const VERSION_LINE: &str = "xxd (uutils-extra) 0.1.4";
 
 #[derive(Default)]
 struct Opts {
