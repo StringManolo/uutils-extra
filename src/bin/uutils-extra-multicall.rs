@@ -18,6 +18,11 @@ mod pkill    { include!("pkill.rs"); }
 mod who      { include!("who.rs"); }
 mod free     { include!("free.rs"); }
 mod kvi      { include!("kvi.rs"); }
+mod tar      { include!("tar.rs"); }
+mod xxd      { include!("xxd.rs"); }
+mod pidof    { include!("pidof.rs"); }
+mod killall  { include!("killall.rs"); }
+mod watch    { include!("watch.rs"); }
 
 use std::env;
 use std::os::unix::process::CommandExt;
@@ -25,7 +30,8 @@ use std::path::Path;
 
 const KNOWN: &[&str] = &[
     "clear", "command", "file", "find", "getconf", "grep", "sed", "wait", "which", 
-    "ldd", "dmesg", "ps", "pgrep", "pkill", "who", "free", "kvi"
+    "ldd", "dmesg", "ps", "pgrep", "pkill", "who", "free", "kvi",
+    "tar", "xxd", "pidof", "killall", "watch"
 ];
 
 const MULTICALL_NAMES: &[&str] = &["uutils-extra", "uutils-extra-multicall"];
@@ -112,6 +118,11 @@ fn dispatch(name: &str) -> ! {
         "who"     => { who::main(); }
         "free"    => { free::main(); }
         "kvi"     => { kvi::main(); }
+        "tar"     => { tar::main(); }
+        "xxd"     => { xxd::main(); }
+        "pidof"   => { pidof::main(); }
+        "killall" => { killall::main(); }
+        "watch"   => { watch::main(); }
         _ => unreachable!(),
     }
     // Reached only if the command returned without calling exit().

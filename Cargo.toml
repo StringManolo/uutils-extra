@@ -10,6 +10,7 @@ syntax = ["dep:syntect"]
 [dependencies]
 syntect = { version = "5.3", default-features = true, features = ["default-fancy"], optional = true }
 regex = "1"
+flate2 = "1"
 libc = "0.2"
 goblin = "0.8"
 portable-atomic = "1"

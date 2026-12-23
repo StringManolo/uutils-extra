@@ -30,7 +30,7 @@ cargo build --release --features syntax    # with syntax highlighting
 cargo test                                 # run the tests
 ```
 
-Syntax highlighting is an optional Cargo feature (it uses the `syntect` crate). If your `Cargo.toml` lists it in `default`, a plain `cargo build --release` includes it and `--no-default-features` removes it. Without it, `--syntax` and `:syntax on` only show a message.
+Syntax highlighting is an optional Cargo feature (it uses the `syntect` crate) and is not enabled by default. The release binaries are built with it. Without it, `--syntax` and `:syntax on` only show a message.
 
 ## Quick start
 
@@ -52,11 +52,13 @@ kvi --config-path            # print where the configuration file lives
 | Keys | Action |
 |---|---|
 | `h j k l`, arrows | Move |
-| `w` `b` | Next / previous word |
-| `0` `^` `$` | Start of line / first non-blank / end of line |
+| `w` `b` `e` | Next word / previous word / end of word |
+| `0` `^` `$`, `Home` `End` | Start of line / first non-blank / end of line (after `$`, `j` and `k` stay at the end) |
+| `{` `}` | Previous / next blank line (paragraph) |
 | `gg` `G` | First / last line |
 | `H` `M` `L` | Top / middle / bottom of the screen |
-| `PageUp` `PageDown`, mouse wheel | Scroll |
+| `PageUp` `PageDown`, `Ctrl-B` `Ctrl-F`, mouse wheel | Scroll a page |
+| `Ctrl-U` `Ctrl-D` | Scroll half a page up / down |
 | mouse click | Place the cursor |
 | `i` `a` `I` `A` `o` `O` | Enter Insert mode |
 | `x` `dd` `dw` `d0` `d$` `dgg` `dG` | Delete |
@@ -66,8 +68,23 @@ kvi --config-path            # print where the configuration file lives
 | `v` `V`, then `y` or `d` | Select characters / lines, copy or delete |
 | `u` `Ctrl-R` `.` | Undo / redo / repeat last change |
 | `/` `?` `n` `N` `*` `#` | Search (regular expressions) |
-| `m` | Set a mark |
+| `m` + letter, `'` + letter | Set a mark / jump to it |
 | `:` | Command line |
+
+### Visual mode
+
+Press `v` to select characters or `V` to select lines. Every Normal mode motion works to extend the selection, including `gg`, `G`, `{`, `}`, search (`n` `N` `*` `#`), page scrolling and the mouse.
+
+| Keys | Action |
+|---|---|
+| `y` | Copy (yank) |
+| `d` `x` `Delete` | Delete |
+| `c` `s` | Change: delete and enter Insert mode |
+| `p` `P` | Replace the selection with the copied text |
+| `~` `u` `U` | Toggle case / lowercase / uppercase |
+| `o` | Jump to the other end of the selection |
+| `v` `V` | Switch between character and line selection, or leave |
+| `Esc` | Leave Visual mode |
 
 ### Insert mode
 
@@ -210,6 +227,27 @@ ai_url=http://127.0.0.1:8080/v1/chat/completions
 The API key is read from the environment, never from the configuration file: `KVI_AI_KEY` (overrides everything), the variable named by `ai_key_env`, or `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`. Export it before starting KVI.
 
 `https` endpoints use the system `curl` (KVI contains no TLS code, which keeps the binary small); plain `http` endpoints, such as a local server, work without it. About 150 lines before and 50 lines after the cursor are sent to the endpoint you configured. Raise `ai_tokens` for models that think before answering.
+
+### The free service preconfigured in Kyanite Linux
+
+KVI itself has no default AI server. The Kyanite Linux root filesystem ships a `~/.kvi/config` that points to the project's completion service (see [kvi-ai](kvi-ai/README.md)), and its `.bashrc` exports the free public key:
+
+```ini
+ai_provider=openai
+ai_url=https://kvi-ai.netlify.app/.netlify/functions/completion
+ai_model=kvi-ai
+ai_key_env=KVI_MASTERKEY
+```
+
+```sh
+export KVI_MASTERKEY='KVI-FREE-AI'
+```
+
+Automatic suggestions are off there (`ai_auto=off`), so nothing is sent until you press `Ctrl-N`.
+
+> **Privacy:** this service forwards chunks of your file to third-party AI providers, which may keep them or train on them. Do not request completions in files that contain credentials or other secrets. If you set `ai_url` to your own provider, nothing is sent to this service.
+
+The free models are small; do not expect much from them.
 
 ### Automatic suggestions (gray text)
 

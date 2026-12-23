@@ -17,7 +17,9 @@ It focuses on portability, low resource usage and support for a wide range of Li
 
 `clear`, `command`, `dmesg`, `file`, `find`, `getconf`, `grep`, `ldd`, `pgrep`, `pkill`, `ps`, `sed`, `wait`, `which`, `who`, `free`, `kvi`, `tar`, `xxd`, `pidof`, `killall`, `watch`.
 
-> kvi is a vi/vim like text editor
+> `kvi` is a small vi/vim-like text editor with optional AI completion. See the [KVI manual](KVI.md).
+
+What changed in the latest rewrite of the tools is summarized in [src/bin/CHANGES.md](src/bin/CHANGES.md).
 
 ## Installation
 
@@ -120,8 +122,11 @@ find --help
 
 ```bash
 cargo build --release --bins
+cargo build --release --bins --features syntax   # kvi with syntax highlighting, as in the releases
 cargo test --all-targets
 ```
+
+`syntax` is an optional Cargo feature and is not enabled by default.
 
 ## Automated Builds and Releases
 

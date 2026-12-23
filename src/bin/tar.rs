@@ -1,8 +1,7 @@
 // tar - an archiver (create, extract, list) for ustar / GNU / pax archives.
 //
-// Pure Rust: gzip (-z, and automatically on read) is implemented here with a streaming inflate
-// and a deflate encoder, so no zlib is needed. bzip2 (-j), xz (-J) and zstd (--zstd) are
-// handled, like GNU tar does, by running the `bzip2` / `xz` / `zstd` programs when they exist.
+// Pure Rust: gzip uses flate2 with its miniz_oxide backend, so no zlib is needed. bzip2 (-j),
+// xz (-J) and zstd (--zstd) are handled, like GNU tar does, by running the `bzip2` / `xz` / `zstd` programs when they exist.
 //
 // No architecture- or libc-specific code is used: device numbers are encoded by hand, and
 // ownership/timestamps go through std or portable libc calls.
@@ -11,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,672 +20,33 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BLOCK: usize = 512;
 
 // ============================================================================================
-// CRC-32 + gzip (inflate / deflate)
+// gzip
 // ============================================================================================
-
-fn crc_table() -> &'static [u32; 256] {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
-            let mut c = i as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-            *e = c;
-        }
-        t
-    })
-}
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let t = crc_table();
-    crc = !crc;
-    for &b in data {
-        crc = t[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
-const LEN_BASE: [u16; 29] =
-    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
-    12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-/// Canonical Huffman decoding table with a single full-width lookup.
-struct Huff {
-    table: Vec<u32>, // (symbol << 4) | length; 0 = invalid
-    bits: u32,
-}
-
-impl Huff {
-    fn new(lengths: &[u8]) -> io::Result<Huff> {
-        let maxlen = lengths.iter().copied().max().unwrap_or(0) as u32;
-        if maxlen == 0 {
-            return Ok(Huff { table: vec![0; 2], bits: 1 });
-        }
-        let mut count = [0u32; 16];
-        for &l in lengths {
-            count[l as usize] += 1;
-        }
-        count[0] = 0;
-        let mut next = [0u32; 16];
-        let mut code = 0u32;
-        for l in 1..16 {
-            code = (code + count[l - 1]) << 1;
-            next[l] = code;
-        }
-        let size = 1usize << maxlen;
-        let mut table = vec![0u32; size];
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l == 0 {
-                continue;
-            }
-            let l = l as u32;
-            let c = next[l as usize];
-            next[l as usize] += 1;
-            if c >= (1 << l) {
-                return Err(bad("invalid Huffman code lengths"));
-            }
-            let rev = c.reverse_bits() >> (32 - l);
-            let mut idx = rev as usize;
-            while idx < size {
-                table[idx] = ((sym as u32) << 4) | l;
-                idx += 1 << l;
-            }
-        }
-        Ok(Huff { table, bits: maxlen })
-    }
-}
-
-enum InfState {
-    BlockHeader,
-    Stored(usize),
-    Codes(Huff, Huff),
-    Done,
-}
-
-struct Inflater<R: BufRead> {
-    r: R,
-    bitbuf: u64,
-    bitcnt: u32,
-    ring: Vec<u8>,
-    rpos: usize,
-    out: Vec<u8>,
-    out_pos: usize,
-    state: InfState,
-    last: bool,
-    eof: bool,
-}
-
-const RING: usize = 1 << 15;
-
-impl<R: BufRead> Inflater<R> {
-    fn new(r: R) -> Self {
-        Inflater {
-            r,
-            bitbuf: 0,
-            bitcnt: 0,
-            ring: vec![0; RING],
-            rpos: 0,
-            out: Vec::with_capacity(1 << 17),
-            out_pos: 0,
-            state: InfState::BlockHeader,
-            last: false,
-            eof: false,
-        }
-    }
-
-    fn refill(&mut self) -> io::Result<()> {
-        while self.bitcnt <= 56 {
-            let buf = self.r.fill_buf()?;
-            if buf.is_empty() {
-                self.eof = true;
-                return Ok(());
-            }
-            // take as many bytes as fit
-            let n = ((64 - self.bitcnt) / 8) as usize;
-            let n = n.min(buf.len());
-            for &b in &buf[..n] {
-                self.bitbuf |= (b as u64) << self.bitcnt;
-                self.bitcnt += 8;
-            }
-            self.r.consume(n);
-        }
-        Ok(())
-    }
-
-    fn bits(&mut self, n: u32) -> io::Result<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        if self.bitcnt < n {
-            self.refill()?;
-            if self.bitcnt < n {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of gzip stream"));
-            }
-        }
-        let v = (self.bitbuf & ((1u64 << n) - 1)) as u32;
-        self.bitbuf >>= n;
-        self.bitcnt -= n;
-        Ok(v)
-    }
-
-    fn sym(&mut self, h: &Huff) -> io::Result<usize> {
-        if self.bitcnt < h.bits {
-            self.refill()?;
-        }
-        let e = h.table[(self.bitbuf & ((1u64 << h.bits) - 1)) as usize];
-        let l = e & 15;
-        if l == 0 || l > self.bitcnt {
-            return Err(bad("invalid Huffman code in gzip data"));
-        }
-        self.bitbuf >>= l;
-        self.bitcnt -= l;
-        Ok((e >> 4) as usize)
-    }
-
-    fn put(&mut self, b: u8) {
-        self.ring[self.rpos & (RING - 1)] = b;
-        self.rpos += 1;
-        self.out.push(b);
-    }
-
-    fn read_dynamic(&mut self) -> io::Result<(Huff, Huff)> {
-        let hlit = self.bits(5)? as usize + 257;
-        let hdist = self.bits(5)? as usize + 1;
-        let hclen = self.bits(4)? as usize + 4;
-        let mut cl = [0u8; 19];
-        for &o in CL_ORDER.iter().take(hclen) {
-            cl[o] = self.bits(3)? as u8;
-        }
-        let clh = Huff::new(&cl)?;
-        let mut lens = vec![0u8; hlit + hdist];
-        let mut i = 0;
-        while i < lens.len() {
-            let s = self.sym(&clh)?;
-            match s {
-                0..=15 => {
-                    lens[i] = s as u8;
-                    i += 1;
-                }
-                16 => {
-                    if i == 0 {
-                        return Err(bad("invalid gzip data"));
-                    }
-                    let prev = lens[i - 1];
-                    let n = 3 + self.bits(2)? as usize;
-                    for _ in 0..n {
-                        if i >= lens.len() {
-                            return Err(bad("invalid gzip data"));
-                        }
-                        lens[i] = prev;
-                        i += 1;
-                    }
-                }
-                _ => {
-                    let n = if s == 17 { 3 + self.bits(3)? as usize } else { 11 + self.bits(7)? as usize };
-                    if i + n > lens.len() {
-                        return Err(bad("invalid gzip data"));
-                    }
-                    i += n; // zeros
-                }
-            }
-        }
-        Ok((Huff::new(&lens[..hlit])?, Huff::new(&lens[hlit..])?))
-    }
-
-    fn fixed() -> io::Result<(Huff, Huff)> {
-        let mut l = [0u8; 288];
-        for (i, e) in l.iter_mut().enumerate() {
-            *e = match i {
-                0..=143 => 8,
-                144..=255 => 9,
-                256..=279 => 7,
-                _ => 8,
-            };
-        }
-        Ok((Huff::new(&l)?, Huff::new(&[5u8; 30])?))
-    }
-
-    /// Decodes until at least `want` bytes of output are pending or the stream ends.
-    fn fill(&mut self, want: usize) -> io::Result<()> {
-        if self.out_pos == self.out.len() {
-            self.out.clear();
-            self.out_pos = 0;
-        }
-        while self.out.len() - self.out_pos < want {
-            match std::mem::replace(&mut self.state, InfState::Done) {
-                InfState::Done => return Ok(()),
-                InfState::BlockHeader => {
-                    if self.last {
-                        self.state = InfState::Done;
-                        return Ok(());
-                    }
-                    self.last = self.bits(1)? == 1;
-                    match self.bits(2)? {
-                        0 => {
-                            // stored: discard the remaining bits of the byte
-                            let drop = self.bitcnt % 8;
-                            self.bitbuf >>= drop;
-                            self.bitcnt -= drop;
-                            let len = self.bits(16)? as usize;
-                            let nlen = self.bits(16)? as usize;
-                            if len != (!nlen & 0xffff) {
-                                return Err(bad("invalid stored block lengths"));
-                            }
-                            self.state = InfState::Stored(len);
-                        }
-                        1 => {
-                            let (a, b) = Self::fixed()?;
-                            self.state = InfState::Codes(a, b);
-                        }
-                        2 => {
-                            let (a, b) = self.read_dynamic()?;
-                            self.state = InfState::Codes(a, b);
-                        }
-                        _ => return Err(bad("invalid gzip block type")),
-                    }
-                }
-                InfState::Stored(mut n) => {
-                    while n > 0 && self.out.len() - self.out_pos < want {
-                        let b = self.bits(8)? as u8;
-                        self.put(b);
-                        n -= 1;
-                    }
-                    self.state = if n == 0 { InfState::BlockHeader } else { InfState::Stored(n) };
-                }
-                InfState::Codes(lit, dist) => {
-                    let mut finished = false;
-                    while self.out.len() - self.out_pos < want {
-                        let s = self.sym(&lit)?;
-                        if s < 256 {
-                            self.put(s as u8);
-                        } else if s == 256 {
-                            finished = true;
-                            break;
-                        } else {
-                            let li = s - 257;
-                            if li >= 29 {
-                                return Err(bad("invalid length code"));
-                            }
-                            let len = LEN_BASE[li] as usize + self.bits(LEN_EXTRA[li] as u32)? as usize;
-                            let ds = self.sym(&dist)?;
-                            if ds >= 30 {
-                                return Err(bad("invalid distance code"));
-                            }
-                            let d = DIST_BASE[ds] as usize + self.bits(DIST_EXTRA[ds] as u32)? as usize;
-                            if d > self.rpos {
-                                return Err(bad("invalid distance in gzip data"));
-                            }
-                            for _ in 0..len {
-                                let b = self.ring[(self.rpos - d) & (RING - 1)];
-                                self.put(b);
-                            }
-                        }
-                    }
-                    self.state = if finished { InfState::BlockHeader } else { InfState::Codes(lit, dist) };
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finished(&self) -> bool {
-        matches!(self.state, InfState::Done) && self.out_pos == self.out.len()
-    }
-}
-
-/// gzip reader: header, deflate stream, CRC trailer, multiple members.
+/// Multi-member gzip reader; anything after a member that is not another member is ignored.
 struct GzReader<R: BufRead> {
-    inf: Option<Inflater<R>>,
-    inner: Option<R>,
-    crc: u32,
-    size: u32,
-    done: bool,
-    started: bool,
-}
-
-impl<R: BufRead> GzReader<R> {
-    fn new(r: R) -> Self {
-        GzReader { inf: None, inner: Some(r), crc: 0, size: 0, done: false, started: false }
-    }
-
-    fn read_header(r: &mut R) -> io::Result<bool> {
-        let mut h = [0u8; 10];
-        let mut got = 0;
-        while got < 10 {
-            let n = r.read(&mut h[got..])?;
-            if n == 0 {
-                if got == 0 {
-                    return Ok(false);
-                }
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of gzip header"));
-            }
-            got += n;
-        }
-        if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 {
-            return Err(bad("not in gzip format"));
-        }
-        let flg = h[3];
-        let skip_cstr = |r: &mut R| -> io::Result<()> {
-            let mut b = [0u8; 1];
-            loop {
-                r.read_exact(&mut b)?;
-                if b[0] == 0 {
-                    return Ok(());
-                }
-            }
-        };
-        if flg & 4 != 0 {
-            let mut l = [0u8; 2];
-            r.read_exact(&mut l)?;
-            let n = u16::from_le_bytes(l) as usize;
-            let mut skip = vec![0u8; n];
-            r.read_exact(&mut skip)?;
-        }
-        if flg & 8 != 0 {
-            skip_cstr(r)?;
-        }
-        if flg & 16 != 0 {
-            skip_cstr(r)?;
-        }
-        if flg & 2 != 0 {
-            let mut c = [0u8; 2];
-            r.read_exact(&mut c)?;
-        }
-        Ok(true)
-    }
+    d: Option<flate2::bufread::GzDecoder<R>>,
 }
 
 impl<R: BufRead> Read for GzReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.done {
-                return Ok(0);
-            }
-            if self.inf.is_none() {
-                let mut r = self.inner.take().unwrap();
-                match Self::read_header(&mut r) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.done = true;
-                        return Ok(0);
-                    }
-                    Err(e) => {
-                        // trailing garbage after the first member (e.g. tape padding) is ignored
-                        if self.started {
-                            self.done = true;
-                            return Ok(0);
-                        }
-                        return Err(e);
-                    }
-                }
-                self.started = true;
-                self.inf = Some(Inflater::new(r));
-                self.crc = 0;
-                self.size = 0;
-            }
-            let inf = self.inf.as_mut().unwrap();
-            inf.fill(buf.len().max(4096))?;
-            let avail = inf.out.len() - inf.out_pos;
-            if avail > 0 {
-                let n = avail.min(buf.len());
-                buf[..n].copy_from_slice(&inf.out[inf.out_pos..inf.out_pos + n]);
-                inf.out_pos += n;
-                self.crc = crc32_update(self.crc, &buf[..n]);
-                self.size = self.size.wrapping_add(n as u32);
+            let Some(d) = self.d.as_mut() else { return Ok(0) };
+            let n = d.read(buf)?;
+            if n > 0 || buf.is_empty() {
                 return Ok(n);
             }
-            if inf.finished() {
-                // trailer: CRC32 and ISIZE, byte aligned after the last block
-                let inf = self.inf.take().unwrap();
-                let mut bits_left = inf.bitcnt;
-                let mut bitbuf = inf.bitbuf;
-                let drop = bits_left % 8;
-                bitbuf >>= drop;
-                bits_left -= drop;
-                let mut r = inf.r;
-                let mut trailer = [0u8; 8];
-                let mut have = 0;
-                while bits_left >= 8 && have < 8 {
-                    trailer[have] = (bitbuf & 0xff) as u8;
-                    bitbuf >>= 8;
-                    bits_left -= 8;
-                    have += 1;
-                }
-                // bytes that were prefetched into the bit buffer beyond the trailer cannot be
-                // pushed back, so refuse to continue with another member in that case
-                let extra_prefetched = bits_left / 8;
-                if have < 8 {
-                    r.read_exact(&mut trailer[have..])?;
-                }
-                let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-                let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-                if crc != self.crc || size != self.size {
-                    return Err(bad("gzip: crc error"));
-                }
-                if extra_prefetched > 0 {
-                    self.done = true;
-                    return Ok(0);
-                }
-                self.inner = Some(r);
-                // the loop continues with a possible next member
-                continue;
-            }
-        }
-    }
-}
-
-// ---- deflate (LZ77 + fixed Huffman codes) ---------------------------------------------------
-
-struct BitWriter {
-    acc: u64,
-    n: u32,
-    out: Vec<u8>,
-}
-
-impl BitWriter {
-    fn put(&mut self, v: u32, bits: u32) {
-        self.acc |= (v as u64) << self.n;
-        self.n += bits;
-        while self.n >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.n -= 8;
-        }
-    }
-    fn flush_byte(&mut self) {
-        if self.n > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc = 0;
-            self.n = 0;
-        }
-    }
-}
-
-fn rev(code: u32, bits: u32) -> u32 {
-    code.reverse_bits() >> (32 - bits)
-}
-
-fn fixed_lit(sym: u32) -> (u32, u32) {
-    match sym {
-        0..=143 => (rev(0x30 + sym, 8), 8),
-        144..=255 => (rev(0x190 + (sym - 144), 9), 9),
-        256..=279 => (rev(sym - 256, 7), 7),
-        _ => (rev(0xC0 + (sym - 280), 8), 8),
-    }
-}
-
-const HASH_BITS: u32 = 15;
-const WINDOW: usize = 32768;
-const CHUNK: usize = 1 << 18;
-
-struct GzWriter<W: Write> {
-    w: W,
-    data: Vec<u8>,
-    done_upto: usize, // bytes of `data` already compressed (the window)
-    bw: BitWriter,
-    head: Vec<i32>,
-    prev: Vec<i32>,
-    crc: u32,
-    size: u32,
-    wrote_header: bool,
-}
-
-impl<W: Write> GzWriter<W> {
-    fn new(w: W) -> Self {
-        GzWriter {
-            w,
-            data: Vec::with_capacity(WINDOW + CHUNK),
-            done_upto: 0,
-            bw: BitWriter { acc: 0, n: 0, out: Vec::new() },
-            head: vec![-1; 1 << HASH_BITS],
-            prev: vec![-1; WINDOW],
-            crc: 0,
-            size: 0,
-            wrote_header: false,
-        }
-    }
-
-    fn hash(d: &[u8], i: usize) -> usize {
-        let v = (d[i] as u32) | ((d[i + 1] as u32) << 8) | ((d[i + 2] as u32) << 16);
-        (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
-    }
-
-    fn insert(&mut self, i: usize) {
-        if i + 3 <= self.data.len() {
-            let h = Self::hash(&self.data, i);
-            self.prev[i & (WINDOW - 1)] = self.head[h];
-            self.head[h] = i as i32;
-        }
-    }
-
-    fn emit_lit(&mut self, b: u8) {
-        let (c, n) = fixed_lit(b as u32);
-        self.bw.put(c, n);
-    }
-
-    fn emit_match(&mut self, len: usize, dist: usize) {
-        let mut li = 28;
-        while LEN_BASE[li] as usize > len {
-            li -= 1;
-        }
-        let (c, n) = fixed_lit(257 + li as u32);
-        self.bw.put(c, n);
-        self.bw.put((len - LEN_BASE[li] as usize) as u32, LEN_EXTRA[li] as u32);
-        let mut di = 29;
-        while DIST_BASE[di] as usize > dist {
-            di -= 1;
-        }
-        self.bw.put(rev(di as u32, 5), 5);
-        self.bw.put((dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di] as u32);
-    }
-
-    /// Compresses data[done_upto..] as one fixed-Huffman block.
-    fn compress(&mut self, last: bool) -> io::Result<()> {
-        if !self.wrote_header {
-            self.w.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3])?;
-            self.wrote_header = true;
-        }
-        // rebuild the hash chains for the window
-        self.head.iter_mut().for_each(|h| *h = -1);
-        for i in 0..self.done_upto {
-            self.insert(i);
-        }
-        self.bw.put(last as u32, 1);
-        self.bw.put(1, 2);
-        let end = self.data.len();
-        let mut i = self.done_upto;
-        while i < end {
-            let mut best_len = 0;
-            let mut best_dist = 0;
-            if i + 3 <= end {
-                let h = Self::hash(&self.data, i);
-                let mut cand = self.head[h];
-                let mut depth = 48;
-                while cand >= 0 && depth > 0 {
-                    let c = cand as usize;
-                    if i - c > WINDOW - 1 {
-                        break;
-                    }
-                    let max = (end - i).min(258);
-                    let mut l = 0;
-                    while l < max && self.data[c + l] == self.data[i + l] {
-                        l += 1;
-                    }
-                    if l > best_len {
-                        best_len = l;
-                        best_dist = i - c;
-                        if l == max {
-                            break;
-                        }
-                    }
-                    let next = self.prev[c & (WINDOW - 1)];
-                    if next >= cand {
-                        break;
-                    }
-                    cand = next;
-                    depth -= 1;
-                }
-            }
-            if best_len >= 3 {
-                self.emit_match(best_len, best_dist);
-                for k in 0..best_len {
-                    self.insert(i + k);
-                }
-                i += best_len;
+            let mut inner = self.d.take().unwrap().into_inner();
+            if inner.fill_buf()?.first() == Some(&0x1f) {
+                self.d = Some(flate2::bufread::GzDecoder::new(inner));
             } else {
-                let b = self.data[i];
-                self.emit_lit(b);
-                self.insert(i);
-                i += 1;
+                io::copy(&mut inner, &mut io::sink())?;
             }
         }
-        let (c, n) = fixed_lit(256);
-        self.bw.put(c, n);
-        if last {
-            self.bw.flush_byte();
-        }
-        self.w.write_all(&self.bw.out)?;
-        self.bw.out.clear();
-        // keep the last 32 KiB as the window for the next block
-        let keep = end.min(WINDOW);
-        self.data.drain(..end - keep);
-        self.done_upto = keep;
-        Ok(())
-    }
-
-    fn finish(mut self) -> io::Result<W> {
-        self.compress(true)?;
-        self.w.write_all(&self.crc.to_le_bytes())?;
-        self.w.write_all(&self.size.to_le_bytes())?;
-        self.w.flush()?;
-        Ok(self.w)
-    }
-}
-
-impl<W: Write> Write for GzWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.crc = crc32_update(self.crc, buf);
-        self.size = self.size.wrapping_add(buf.len() as u32);
-        self.data.extend_from_slice(buf);
-        while self.data.len() - self.done_upto >= CHUNK {
-            self.compress(false)?;
-        }
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -696,7 +56,7 @@ impl<W: Write> Write for GzWriter<W> {
 
 enum Sink {
     Plain(Box<dyn Write>),
-    Gz(Option<GzWriter<Box<dyn Write>>>),
+    Gz(Option<flate2::write::GzEncoder<Box<dyn Write>>>),
     Child(Option<std::process::Child>),
 }
 
@@ -704,18 +64,15 @@ impl Sink {
     fn finish(&mut self) -> io::Result<()> {
         match self {
             Sink::Plain(w) => w.flush(),
-            Sink::Gz(g) => {
-                if let Some(g) = g.take() {
-                    g.finish()?;
-                }
-                Ok(())
-            }
+            Sink::Gz(g) => match g.take() {
+                Some(g) => g.finish()?.flush(),
+                None => Ok(()),
+            },
             Sink::Child(c) => {
                 if let Some(mut ch) = c.take() {
                     drop(ch.stdin.take());
-                    let st = ch.wait()?;
-                    if !st.success() {
-                        return Err(io::Error::new(io::ErrorKind::Other, "compressor failed"));
+                    if !ch.wait()?.success() {
+                        return Err(io::Error::other("compressor failed"));
                     }
                 }
                 Ok(())
@@ -729,9 +86,8 @@ impl Write for Sink {
         match self {
             Sink::Plain(w) => w.write(buf),
             Sink::Gz(Some(g)) => g.write(buf),
-            Sink::Gz(None) => Err(io::Error::new(io::ErrorKind::Other, "closed")),
             Sink::Child(Some(c)) => c.stdin.as_mut().unwrap().write(buf),
-            Sink::Child(None) => Err(io::Error::new(io::ErrorKind::Other, "closed")),
+            _ => Err(io::Error::other("closed")),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -749,14 +105,23 @@ enum Comp {
     Bzip2,
     Xz,
     Zstd,
+    Lzma,
+    Lzip,
+    Lzop,
+    Compress,
 }
 
-fn comp_program(c: Comp) -> Option<(&'static str, &'static [&'static str], &'static [&'static str])> {
+fn comp_program(c: Comp) -> &'static str {
     match c {
-        Comp::Bzip2 => Some(("bzip2", &["-c"], &["-dc"])),
-        Comp::Xz => Some(("xz", &["-c"], &["-dc"])),
-        Comp::Zstd => Some(("zstd", &["-q", "-c"], &["-q", "-dc"])),
-        _ => None,
+        Comp::None => "cat",
+        Comp::Gzip => "gzip",
+        Comp::Bzip2 => "bzip2",
+        Comp::Xz => "xz",
+        Comp::Zstd => "zstd",
+        Comp::Lzma => "lzma",
+        Comp::Lzip => "lzip",
+        Comp::Lzop => "lzop",
+        Comp::Compress => "compress",
     }
 }
 
@@ -765,36 +130,60 @@ fn fatal(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-fn open_sink(file: Option<&str>, comp: Comp) -> Sink {
-    let raw: Box<dyn Write> = match file {
-        None | Some("-") => Box::new(BufWriter::with_capacity(1 << 16, io::stdout())),
-        Some(f) => match File::create(f) {
-            Ok(h) => Box::new(BufWriter::with_capacity(1 << 16, h)),
-            Err(e) => fatal(&format!("{}: Cannot open: {}", f, io_msg(&e))),
-        },
-    };
-    match comp {
-        Comp::None => Sink::Plain(raw),
-        Comp::Gzip => Sink::Gz(Some(GzWriter::new(raw))),
-        _ => {
-            let (prog, args, _) = comp_program(comp).unwrap();
-            drop(raw);
-            let out: Stdio = match file {
-                None | Some("-") => Stdio::inherit(),
-                Some(f) => match File::create(f) {
-                    Ok(h) => Stdio::from(h),
-                    Err(e) => fatal(&format!("{}: Cannot open: {}", f, io_msg(&e))),
-                },
-            };
-            match Command::new(prog).args(args).stdin(Stdio::piped()).stdout(out).spawn() {
-                Ok(c) => Sink::Child(Some(c)),
-                Err(e) => fatal(&format!("{}: Cannot exec: {}", prog, io_msg(&e))),
-            }
-        }
+/// Command for an external (de)compressor; `custom` is the value of -I and may carry arguments.
+fn filter_command(comp: Comp, custom: Option<&str>, decompress: bool) -> (String, Command) {
+    let mut words: Vec<&str> = custom.map(|p| p.split_whitespace().collect()).unwrap_or_default();
+    if words.is_empty() {
+        words = vec![comp_program(comp)];
+    }
+    let mut cmd = Command::new(words[0]);
+    cmd.args(&words[1..]);
+    if decompress {
+        cmd.arg("-d");
+    }
+    (words[0].to_string(), cmd)
+}
+
+fn open_sink(file: Option<&str>, comp: Comp, custom: Option<&str>) -> Sink {
+    let file = file.filter(|f| *f != "-");
+    let handle = file.map(|f| File::create(f).unwrap_or_else(|e| fatal(&format!("{}: Cannot open: {}", f, io_msg(&e)))));
+    if custom.is_none() && matches!(comp, Comp::None | Comp::Gzip) {
+        let raw: Box<dyn Write> = match handle {
+            Some(h) => Box::new(BufWriter::with_capacity(1 << 16, h)),
+            None => Box::new(BufWriter::with_capacity(1 << 16, io::stdout())),
+        };
+        return match comp {
+            Comp::Gzip => Sink::Gz(Some(flate2::write::GzEncoder::new(raw, flate2::Compression::default()))),
+            _ => Sink::Plain(raw),
+        };
+    }
+    let (prog, mut cmd) = filter_command(comp, custom, false);
+    cmd.stdin(Stdio::piped()).stdout(handle.map_or_else(Stdio::inherit, Stdio::from));
+    match cmd.spawn() {
+        Ok(c) => Sink::Child(Some(c)),
+        Err(e) => fatal(&format!("{}: Cannot exec: {}", prog, io_msg(&e))),
     }
 }
 
-fn open_source(file: Option<&str>, forced: Comp) -> Box<dyn Read> {
+struct Source {
+    r: Box<dyn Read>,
+    child: Option<std::process::Child>,
+}
+
+impl Source {
+    /// Reads to the end (so gzip checks its CRC) and collects the decompressor's status.
+    fn finish(mut self) -> io::Result<()> {
+        io::copy(&mut self.r, &mut io::sink())?;
+        if let Some(mut ch) = self.child.take() {
+            if !ch.wait()?.success() {
+                return Err(io::Error::other("Child returned a failure status"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_source(file: Option<&str>, forced: Comp, custom: Option<&str>) -> Source {
     let raw: Box<dyn Read + Send> = match file {
         None | Some("-") => Box::new(io::stdin()),
         Some(f) => match File::open(f) {
@@ -803,35 +192,52 @@ fn open_source(file: Option<&str>, forced: Comp) -> Box<dyn Read> {
         },
     };
     let mut br = BufReader::with_capacity(1 << 16, raw);
-    let head: Vec<u8> = br.fill_buf().map(|b| b.iter().take(6).copied().collect()).unwrap_or_default();
-    let comp = if head.starts_with(&[0x1f, 0x8b]) {
-        Comp::Gzip
-    } else if head.starts_with(b"BZh") {
-        Comp::Bzip2
-    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
-        Comp::Xz
-    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        Comp::Zstd
-    } else {
-        Comp::None
-    };
-    let _ = forced;
-    match comp {
-        Comp::None => Box::new(br),
-        Comp::Gzip => Box::new(GzReader::new(br)),
-        _ => {
-            let (prog, _, args) = comp_program(comp).unwrap();
-            let mut child = match Command::new(prog).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
-                Ok(c) => c,
-                Err(e) => fatal(&format!("{}: Cannot exec: {}", prog, io_msg(&e))),
-            };
-            let mut stdin = child.stdin.take().unwrap();
-            std::thread::spawn(move || {
-                let _ = io::copy(&mut br, &mut stdin);
-            });
-            Box::new(child.stdout.take().unwrap())
+    // a pipe may deliver the magic number in pieces
+    let mut head = [0u8; 6];
+    let mut got = 0;
+    while got < head.len() {
+        match br.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => fatal(&format!("Cannot read: {}", io_msg(&e))),
         }
     }
+    let head = head[..got].to_vec();
+    let br = BufReader::with_capacity(1 << 16, io::Cursor::new(head.clone()).chain(br));
+    let magic: [(&[u8], Comp); 7] = [
+        (&[0x1f, 0x8b], Comp::Gzip),
+        (b"BZh", Comp::Bzip2),
+        (&[0xfd, b'7', b'z', b'X', b'Z', 0], Comp::Xz),
+        (&[0x28, 0xb5, 0x2f, 0xfd], Comp::Zstd),
+        (b"LZIP", Comp::Lzip),
+        (&[0x89, b'L', b'Z', b'O'], Comp::Lzop),
+        (&[0x1f, 0x9d], Comp::Compress),
+    ];
+    let mut comp = magic.iter().find(|(m, _)| head.starts_with(m)).map_or(Comp::None, |x| x.1);
+    // .lzma has no magic number
+    if comp == Comp::None && (forced == Comp::Lzma || file.is_some_and(|f| f.ends_with(".lzma"))) {
+        comp = Comp::Lzma;
+    }
+    if custom.is_none() {
+        match comp {
+            Comp::None => return Source { r: Box::new(br), child: None },
+            Comp::Gzip => return Source { r: Box::new(GzReader { d: Some(flate2::bufread::GzDecoder::new(br)) }), child: None },
+            _ => {}
+        }
+    }
+    // ncompress is often missing; gzip reads that format too
+    let comp = if comp == Comp::Compress { Comp::Gzip } else { comp };
+    let (prog, mut cmd) = filter_command(comp, custom, true);
+    let mut child = match cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => fatal(&format!("{}: Cannot exec: {}", prog, io_msg(&e))),
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let mut br = br;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut br, &mut stdin);
+    });
+    Source { r: Box::new(child.stdout.take().unwrap()), child: Some(child) }
 }
 
 fn io_msg(e: &io::Error) -> String {
@@ -860,6 +266,8 @@ struct Header {
     gname: String,
     devmajor: u32,
     devminor: u32,
+    /// (offset, length) of the stored pieces and the logical size of a sparse member
+    sparse: Option<(Vec<(u64, u64)>, u64)>,
 }
 
 fn cstr(b: &[u8]) -> &[u8] {
@@ -939,6 +347,7 @@ fn parse_header(b: &[u8; BLOCK]) -> io::Result<Header> {
         gname: if is_ustar { String::from_utf8_lossy(cstr(&b[297..329])).into_owned() } else { String::new() },
         devmajor: if is_ustar { num(329..337).unwrap_or(0) as u32 } else { 0 },
         devminor: if is_ustar { num(337..345).unwrap_or(0) as u32 } else { 0 },
+        sparse: None,
     })
 }
 
@@ -1050,6 +459,32 @@ struct Cfg {
     remove_files: bool,
     names: Vec<(Option<PathBuf>, String)>,
     errors: u32,
+    program: Option<String>,
+    interactive: bool,
+    verify: bool,
+    ignore_zeros: bool,
+    record: usize,
+    owner: Option<(String, u64)>,
+    group: Option<(String, u64)>,
+    new_mode: Option<String>,
+    new_mtime: Option<i64>,
+    newer: Option<i64>,
+    newer_mtime_only: bool,
+    transforms: Vec<Transform>,
+    show_transformed: bool,
+    exclude_vcs: bool,
+    exclude_backups: bool,
+    exclude_caches: bool,
+    skip_old: bool,
+    keep_newer: bool,
+    keep_dir_symlink: bool,
+    one_top_level: Option<String>,
+    checkpoint: u64,
+    checkpoint_dot: bool,
+    occurrence: Option<usize>,
+    ignore_failed_read: bool,
+    hard_deref: bool,
+    atime_preserve: bool,
 }
 
 fn print_help() {
@@ -1109,7 +544,15 @@ Informative output:
   -v, --verbose              verbosely list files processed
       --totals               print total bytes after processing the archive
   -V, --version              print program version
-      --help                 give this help list"
+      --help                 give this help list
+
+Also supported:
+  -r -u -A -d --delete       append, update, concatenate, compare, delete
+  -I PROG, --lzma --lzip --lzop -Z   other compressors
+  -w -W -i -b N -N DATE      confirm, verify, ignore zeros, blocking factor, newer than
+  --owner --group --mode --mtime --transform --show-transformed-names
+  --exclude-vcs --exclude-backups --exclude-caches --skip-old-files --keep-newer-files
+  --keep-directory-symlink --one-top-level --occurrence --checkpoint --ignore-failed-read"
     );
 }
 
@@ -1126,17 +569,17 @@ fn parse_args() -> Cfg {
     let mut old_args: Vec<String> = Vec::new();
     let mut args = args;
     if let Some(first) = args.first() {
-        if !first.starts_with('-') && !first.is_empty() && first.chars().all(|ch| "ctxrudAzjJavfCTXkmpOhPVwLlg".contains(ch)) && first.chars().any(|ch| "ctx".contains(ch)) {
+        if !first.starts_with('-') && !first.is_empty() {
             let bundle = args.remove(0);
-            let mut converted = vec![format!("-{}", bundle.replace(['f', 'C', 'T', 'X'], ""))];
-            for ch in bundle.chars().filter(|ch| "fCTX".contains(*ch)) {
-                if args.is_empty() {
-                    fatal(&format!("option requires an argument -- '{}'", ch));
+            for ch in bundle.chars() {
+                old_args.push(format!("-{}", ch));
+                if "fCTXbINHKgVF".contains(ch) {
+                    if args.is_empty() {
+                        fatal(&format!("option requires an argument -- '{}'", ch));
+                    }
+                    old_args.push(args.remove(0));
                 }
-                converted.push(format!("-{}", ch));
-                converted.push(args.remove(0));
             }
-            old_args = converted;
         }
     }
     let mut all: Vec<String> = old_args;
@@ -1204,12 +647,70 @@ fn parse_args() -> Cfg {
                 "one-file-system" => c.one_fs = true,
                 "remove-files" => c.remove_files = true,
                 "keep-old-files" => c.keep_old = true,
-                "overwrite" | "unlink-first" | "overwrite-dir" | "no-overwrite-dir" | "no-same-permissions" | "sparse" | "blocking-factor" => {
-                    if name == "blocking-factor" && inline.is_none() {
-                        take(&mut i, &name);
+                "overwrite" | "unlink-first" | "overwrite-dir" | "no-overwrite-dir" | "seek" | "preserve-order" | "same-order"
+                | "delay-directory-restore" | "no-delay-directory-restore" | "no-xattrs" | "no-acls" | "no-selinux" | "no-seek" => {}
+                "no-same-permissions" => c.preserve = false,
+                "sparse" => eprintln!("tar: warning: sparse creation is not supported; files are stored in full"),
+                "blocking-factor" => c.record = blocking(&value(&mut i)),
+                "xattrs" | "acls" | "selinux" => fatal(&format!("--{} is not supported", name)),
+                "append" => set_mode(&mut c, 'r'),
+                "update" => set_mode(&mut c, 'u'),
+                "diff" | "compare" => set_mode(&mut c, 'd'),
+                "delete" => set_mode(&mut c, 'D'),
+                "catenate" | "concatenate" => set_mode(&mut c, 'A'),
+                "use-compress-program" => c.program = Some(value(&mut i)),
+                "lzma" => c.comp = Some(Comp::Lzma),
+                "lzip" => c.comp = Some(Comp::Lzip),
+                "lzop" => c.comp = Some(Comp::Lzop),
+                "compress" | "uncompress" => c.comp = Some(Comp::Compress),
+                "interactive" | "confirmation" => c.interactive = true,
+                "verify" => c.verify = true,
+                "ignore-zeros" => c.ignore_zeros = true,
+                "owner" => c.owner = Some(owner_spec(&value(&mut i), "/etc/passwd")),
+                "group" => c.group = Some(owner_spec(&value(&mut i), "/etc/group")),
+                "mode" => {
+                    let m = value(&mut i);
+                    if apply_mode(&m, 0, false).is_none() {
+                        fatal(&format!("{}: Invalid mode", m));
                     }
-                    if name == "no-same-permissions" {
-                        c.preserve = false;
+                    c.new_mode = Some(m);
+                }
+                "mtime" => c.new_mtime = Some(parse_date(&value(&mut i))),
+                "newer" | "after-date" | "newer-mtime" => {
+                    c.newer_mtime_only = name == "newer-mtime";
+                    c.newer = Some(parse_date(&value(&mut i)));
+                }
+                "transform" | "xform" => c.transforms.extend(Transform::parse(&value(&mut i))),
+                "show-transformed-names" | "show-stored-names" => c.show_transformed = true,
+                "exclude-vcs" => c.exclude_vcs = true,
+                "exclude-backups" => c.exclude_backups = true,
+                "exclude-caches" => c.exclude_caches = true,
+                "skip-old-files" => c.skip_old = true,
+                "keep-newer-files" => c.keep_newer = true,
+                "keep-directory-symlink" => c.keep_dir_symlink = true,
+                "one-top-level" => c.one_top_level = Some(inline.clone().unwrap_or_default()),
+                "checkpoint" => c.checkpoint = inline.as_deref().and_then(|v| v.parse().ok()).unwrap_or(10),
+                "checkpoint-action" => {
+                    let v = value(&mut i);
+                    if v != "dot" && v != "." {
+                        fatal(&format!("--checkpoint-action={} is not supported", v));
+                    }
+                    c.checkpoint_dot = true;
+                }
+                "occurrence" => c.occurrence = Some(inline.as_deref().and_then(|v| v.parse().ok()).unwrap_or(1)),
+                "ignore-failed-read" => c.ignore_failed_read = true,
+                "hard-dereference" => c.hard_deref = true,
+                "atime-preserve" => c.atime_preserve = true,
+                "sort" => {
+                    let v = value(&mut i);
+                    if v != "name" && v != "none" {
+                        fatal(&format!("--sort={} is not supported", v));
+                    }
+                }
+                "format" => {
+                    let v = value(&mut i);
+                    if v != "gnu" && v != "oldgnu" {
+                        eprintln!("tar: warning: --format={} is not supported; writing GNU format", v);
                     }
                 }
                 "touch" => c.no_mtime = true,
@@ -1234,11 +735,7 @@ fn parse_args() -> Cfg {
                 "no-wildcards" => c.wildcards = false,
                 "wildcards-match-slash" | "no-wildcards-match-slash" | "anchored" | "no-anchored" | "totals-format" | "force-local" | "no-ignore-command-error" => {}
                 "totals" => c.totals = true,
-                "format" | "owner" | "group" | "mode" | "mtime" | "transform" | "xform" | "index-file" | "warning" | "use-compress-program" => {
-                    if inline.is_none() && name != "warning" {
-                        take(&mut i, &name);
-                    }
-                }
+                "warning" => {}
                 "help" => {
                     print_help();
                     std::process::exit(0);
@@ -1300,7 +797,19 @@ fn parse_args() -> Cfg {
                 'm' => c.no_mtime = true,
                 'O' => c.to_stdout = true,
                 'p' | 's' => c.preserve = true,
-                'S' | 'w' | 'l' | 'U' | 'B' | 'g' => {}
+                'S' => eprintln!("tar: warning: sparse creation is not supported; files are stored in full"),
+                'l' | 'U' | 'B' | 'n' => {}
+                'r' => set_mode(&mut c, 'r'),
+                'u' => set_mode(&mut c, 'u'),
+                'd' => set_mode(&mut c, 'd'),
+                'A' => set_mode(&mut c, 'A'),
+                'w' => c.interactive = true,
+                'W' => c.verify = true,
+                'i' => c.ignore_zeros = true,
+                'b' => c.record = blocking(&arg(&mut i, &mut j)),
+                'I' => c.program = Some(arg(&mut i, &mut j)),
+                'Z' => c.comp = Some(Comp::Compress),
+                'N' => c.newer = Some(parse_date(&arg(&mut i, &mut j))),
                 'V' => {
                     println!("tar (uutils-extra) {}", VERSION);
                     std::process::exit(0);
@@ -1337,12 +846,312 @@ fn parse_args() -> Cfg {
                 Some(Comp::Xz)
             } else if l.ends_with(".zst") || l.ends_with(".tzst") {
                 Some(Comp::Zstd)
+            } else if l.ends_with(".lzma") {
+                Some(Comp::Lzma)
+            } else if l.ends_with(".lz") {
+                Some(Comp::Lzip)
+            } else if l.ends_with(".lzo") {
+                Some(Comp::Lzop)
             } else {
                 None
             };
         }
     }
+    for d in &c.dirs {
+        match fs::metadata(d) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => fatal(&format!("{}: Cannot open: Not a directory", d.display())),
+            Err(e) => fatal(&format!("{}: Cannot open: {}", d.display(), io_msg(&e))),
+        }
+    }
     c
+}
+
+// ============================================================================================
+// Values of --owner, --mode, --mtime, --transform ...
+// ============================================================================================
+
+fn blocking(v: &str) -> usize {
+    match v.parse::<usize>() {
+        Ok(n) if n > 0 && n < (1 << 20) => n * BLOCK,
+        _ => fatal(&format!("{}: Invalid blocking factor", v)),
+    }
+}
+
+/// NAME, ID or NAME:ID
+fn owner_spec(v: &str, db: &str) -> (String, u64) {
+    let ids = load_ids(db);
+    if let Some((n, id)) = v.split_once(':') {
+        return (n.to_string(), id.parse().unwrap_or_else(|_| fatal(&format!("{}: Invalid owner or group ID", v))));
+    }
+    if let Ok(id) = v.parse::<u64>() {
+        return (ids.get(&(id as u32)).cloned().unwrap_or_default(), id);
+    }
+    match ids.iter().find(|(_, n)| *n == v) {
+        Some((id, _)) => (v.to_string(), *id as u64),
+        None => fatal(&format!("{}: Invalid owner or group", v)),
+    }
+}
+
+/// Octal or symbolic (u+x,go-w,a=rX) mode, as in chmod.
+fn apply_mode(spec: &str, old: u32, is_dir: bool) -> Option<u32> {
+    if let Ok(v) = u32::from_str_radix(spec, 8) {
+        return (v <= 0o7777).then_some(v);
+    }
+    let mut mode = old;
+    for clause in spec.split(',') {
+        let op_at = clause.find(['+', '-', '='])?;
+        let mut who = 0;
+        for ch in clause[..op_at].chars() {
+            who |= match ch {
+                'u' => 0o4700,
+                'g' => 0o2070,
+                'o' => 0o1007,
+                'a' => 0o7777,
+                _ => return None,
+            };
+        }
+        if who == 0 {
+            who = 0o7777;
+        }
+        let mut bits = 0;
+        for ch in clause[op_at + 1..].chars() {
+            bits |= match ch {
+                'r' => 0o444,
+                'w' => 0o222,
+                'x' => 0o111,
+                'X' if is_dir || old & 0o111 != 0 => 0o111,
+                'X' => 0,
+                's' => 0o6000,
+                't' => 0o1000,
+                _ => return None,
+            };
+        }
+        match &clause[op_at..op_at + 1] {
+            "+" => mode |= bits & who,
+            "-" => mode &= !(bits & who),
+            _ => mode = (mode & !who) | (bits & who),
+        }
+    }
+    Some(mode)
+}
+
+/// @SECONDS, YYYY-MM-DD[ HH:MM[:SS]][Z|UTC|+HH:MM], or the path of a reference file.
+fn parse_date(v: &str) -> i64 {
+    if let Some(n) = v.strip_prefix('@').and_then(|n| n.split('.').next()?.parse().ok()) {
+        return n;
+    }
+    if v.starts_with('/') || v.starts_with('.') {
+        match fs::metadata(v) {
+            Ok(m) => return m.mtime(),
+            Err(e) => fatal(&format!("{}: Cannot stat: {}", v, io_msg(&e))),
+        }
+    }
+    let re = regex::Regex::new(r"^(\d{4})-(\d\d?)-(\d\d?)(?:[ T](\d\d?):(\d\d)(?::(\d\d))?)?\s*(Z|UTC|GMT|[+-]\d\d:?\d\d)?$").unwrap();
+    let Some(m) = re.captures(v) else { fatal(&format!("{}: Unsupported date format", v)) };
+    let n = |i: usize| m.get(i).map_or(0, |x| x.as_str().parse::<i32>().unwrap_or(0));
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = n(1) - 1900;
+    tm.tm_mon = n(2) - 1;
+    tm.tm_mday = n(3);
+    tm.tm_hour = n(4);
+    tm.tm_min = n(5);
+    tm.tm_sec = n(6);
+    tm.tm_isdst = -1;
+    match m.get(7).map(|z| z.as_str()) {
+        None => unsafe { libc::mktime(&mut tm) as i64 },
+        Some(z) => {
+            let utc = unsafe { libc::timegm(&mut tm) as i64 };
+            if z.starts_with(['+', '-']) {
+                let d: String = z[1..].chars().filter(|c| *c != ':').collect();
+                let d: i64 = d.parse().unwrap_or(0);
+                let off = (d / 100) * 3600 + (d % 100) * 60;
+                if z.starts_with('+') { utc - off } else { utc + off }
+            } else {
+                utc
+            }
+        }
+    }
+}
+
+/// One sed-style `s/regex/replacement/flags` expression.
+struct Transform {
+    re: regex::bytes::Regex,
+    with: Vec<u8>,
+    global: bool,
+    nth: usize,
+    names: bool,
+    symlinks: bool,
+    hardlinks: bool,
+}
+
+fn basic_to_extended(p: &str) -> String {
+    let mut out = String::new();
+    let mut it = p.chars();
+    let mut in_set = false;
+    while let Some(ch) = it.next() {
+        if in_set {
+            if ch == '\\' || ch == '[' && !out.ends_with('[') {
+                out.push('\\');
+            }
+            out.push(ch);
+            in_set = ch != ']';
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_set = true;
+                out.push(ch);
+            }
+            '\\' => match it.next() {
+                Some(n @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) => out.push(n),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push_str("\\\\"),
+            },
+            '(' | ')' | '{' | '}' | '+' | '?' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+impl Transform {
+    fn parse(expr: &str) -> Vec<Transform> {
+        let invalid = || -> ! { fatal(&format!("Invalid transform expression: {}", expr)) };
+        let mut out = Vec::new();
+        let mut it = expr.chars().peekable();
+        while it.peek().is_some() {
+            if it.next() != Some('s') {
+                invalid();
+            }
+            let Some(delim) = it.next() else { invalid() };
+            let mut part = || {
+                let mut s = String::new();
+                loop {
+                    match it.next() {
+                        Some(c) if c == delim => return s,
+                        Some('\\') => match it.next() {
+                            Some(n) if n == delim => s.push(n),
+                            Some(n) => {
+                                s.push('\\');
+                                s.push(n);
+                            }
+                            None => invalid(),
+                        },
+                        Some(c) => s.push(c),
+                        None => invalid(),
+                    }
+                }
+            };
+            let pat = part();
+            let rep = part();
+            let (mut global, mut icase, mut extended, mut nth) = (false, false, false, 0);
+            let (mut names, mut symlinks, mut hardlinks) = (true, true, true);
+            for f in it.by_ref() {
+                match f {
+                    ';' => break,
+                    'g' => global = true,
+                    'i' => icase = true,
+                    'x' => extended = true,
+                    '0'..='9' => nth = nth * 10 + f.to_digit(10).unwrap() as usize,
+                    'r' => names = true,
+                    'R' => names = false,
+                    's' => symlinks = true,
+                    'S' => symlinks = false,
+                    'h' => hardlinks = true,
+                    'H' => hardlinks = false,
+                    _ => invalid(),
+                }
+            }
+            let pat = if extended { pat } else { basic_to_extended(&pat) };
+            let Ok(re) = regex::bytes::RegexBuilder::new(&pat).case_insensitive(icase).build() else { invalid() };
+            // translate \1 and & into the regex crate's syntax
+            let mut with = String::new();
+            let mut r = rep.chars();
+            while let Some(c) = r.next() {
+                match c {
+                    '&' => with.push_str("${0}"),
+                    '$' => with.push_str("$$"),
+                    '\\' => match r.next() {
+                        Some(d @ '0'..='9') => with.push_str(&format!("${{{}}}", d)),
+                        Some('n') => with.push('\n'),
+                        Some(o) => with.push(o),
+                        None => with.push('\\'),
+                    },
+                    _ => with.push(c),
+                }
+            }
+            out.push(Transform { re, with: with.into_bytes(), global, nth, names, symlinks, hardlinks });
+        }
+        out
+    }
+
+    fn apply(&self, s: &[u8]) -> Vec<u8> {
+        if self.nth <= 1 {
+            let limit = if self.global { 0 } else { 1 };
+            return self.re.replacen(s, limit, &self.with[..]).into_owned();
+        }
+        let mut out = Vec::new();
+        let mut last = 0;
+        for (k, m) in self.re.captures_iter(s).enumerate() {
+            if k + 1 == self.nth || self.global && k + 1 > self.nth {
+                let all = m.get(0).unwrap();
+                out.extend_from_slice(&s[last..all.start()]);
+                m.expand(&self.with, &mut out);
+                last = all.end();
+            }
+        }
+        out.extend_from_slice(&s[last..]);
+        out
+    }
+}
+
+/// kind: 'r' member name, 's' symlink target, 'h' hard link target
+fn transformed(c: &Cfg, name: &[u8], kind: char) -> Vec<u8> {
+    let mut out = name.to_vec();
+    for t in &c.transforms {
+        if match kind {
+            'r' => t.names,
+            's' => t.symlinks,
+            _ => t.hardlinks,
+        } {
+            out = t.apply(&out);
+        }
+    }
+    out
+}
+
+/// -w
+fn confirm(c: &Cfg, what: &str, name: &[u8]) -> bool {
+    if !c.interactive {
+        return true;
+    }
+    eprint!("{} '{}'? ", what, String::from_utf8_lossy(name));
+    let mut answer = String::new();
+    let archive_on_stdin = !matches!(c.mode, Some('c')) && matches!(c.file.as_deref(), None | Some("-"));
+    let read = if archive_on_stdin {
+        File::open("/dev/tty").and_then(|t| BufReader::new(t).read_line(&mut answer))
+    } else {
+        io::stdin().read_line(&mut answer)
+    };
+    read.is_ok() && answer.trim_start().starts_with(['y', 'Y'])
+}
+
+fn checkpoint(c: &Cfg, records: u64, last: &mut u64, what: &str) {
+    while c.checkpoint > 0 && records >= *last + c.checkpoint {
+        *last += c.checkpoint;
+        if c.checkpoint_dot {
+            eprint!(".");
+        } else {
+            eprintln!("tar: {} checkpoint {}", what, last);
+        }
+    }
 }
 
 // ============================================================================================
@@ -1559,6 +1368,11 @@ struct Creator<'a> {
     archive_id: Option<(u64, u64)>,
     bytes: u64,
     verbose_to_stderr: bool,
+    /// --remove-files: deleted only once the archive has been written completely
+    remove: Vec<(PathBuf, bool)>,
+    /// -u: newest mtime of each member already in the archive
+    newest: HashMap<Vec<u8>, i64>,
+    checkpointed: u64,
 }
 
 impl<'a> Creator<'a> {
@@ -1567,6 +1381,7 @@ impl<'a> Creator<'a> {
             fatal(&format!("Error writing archive: {}", io_msg(&e)));
         }
         self.bytes += data.len() as u64;
+        checkpoint(self.c, self.bytes / self.c.record as u64, &mut self.checkpointed, "Write");
     }
 
     fn long_entry(&mut self, kind: u8, data: &[u8]) {
@@ -1585,7 +1400,9 @@ impl<'a> Creator<'a> {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("tar: {}: Cannot stat: {}", fs_path.display(), io_msg(&e));
-                self.c.errors += 1;
+                if !self.c.ignore_failed_read {
+                    self.c.errors += 1;
+                }
                 return;
             }
         };
@@ -1611,7 +1428,11 @@ impl<'a> Creator<'a> {
                 name = b".".to_vec();
             }
         }
-        if excluded(self.c, &name) {
+        let base_name = fs_path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
+        if excluded(self.c, &name)
+            || !top && self.c.exclude_vcs && [&b".git"[..], b".svn", b".hg", b".bzr", b"CVS", b"RCS", b"SCCS", b"_darcs", b".gitignore", b".gitmodules", b".gitattributes", b".cvsignore", b".hgignore", b".bzrignore"].contains(&base_name)
+            || !top && self.c.exclude_backups && (base_name.ends_with(b"~") || base_name.starts_with(b".#") || base_name.starts_with(b"#") && base_name.ends_with(b"#"))
+        {
             return;
         }
         let ft = meta.file_type();
@@ -1638,7 +1459,7 @@ impl<'a> Creator<'a> {
             h.typeflag = b'2';
             link = fs::read_link(fs_path).map(|p| p.into_os_string().into_vec()).unwrap_or_default();
         } else if ft.is_file() {
-            if meta.nlink() > 1 {
+            if meta.nlink() > 1 && !self.c.hard_deref {
                 if let Some(first) = self.hard.get(&(meta.dev(), meta.ino())) {
                     h.typeflag = b'1';
                     link = first.clone();
@@ -1661,28 +1482,86 @@ impl<'a> Creator<'a> {
             eprintln!("tar: {}: socket ignored", fs_path.display());
             return;
         }
-        // long names: ustar prefix split is not used; GNU 'L'/'K' entries carry them
-        if h.name.len() > 100 {
-            let n = h.name.clone();
-            self.long_entry(b'L', &n);
+        // --newer skips unchanged files, -u those already up to date; directories are still walked
+        let mut stored = transformed(self.c, &h.name, 'r');
+        if stored.is_empty() {
+            stored = h.name.clone();
         }
-        if link.len() > 100 {
-            let l = link.clone();
-            self.long_entry(b'K', &l);
+        let old = !ft.is_dir() && self.c.newer.is_some_and(|t| meta.mtime() <= t && (self.c.newer_mtime_only || meta.ctime() <= t));
+        let current = self.newest.get(&stored).is_some_and(|&t| meta.mtime() <= t);
+        let mut emit = !old && !current;
+        if emit && !confirm(self.c, "add", &h.name) {
+            return;
         }
-        let hb = build_header(&h, &h.name, &link);
-        self.write(&hb);
-        if self.c.verbose > 0 {
-            let line = lossy(&h.name);
-            if self.verbose_to_stderr {
-                eprintln!("{}", line);
-            } else {
-                println!("{}", line);
+        // open before writing the header, so that an unreadable file leaves no bogus member
+        let mut data: Option<File> = None;
+        if let (true, Some(p)) = (emit, &data_path) {
+            match File::open(p) {
+                Ok(f) => data = Some(f),
+                Err(e) => {
+                    eprintln!("tar: {}: Cannot open: {}", p.display(), io_msg(&e));
+                    if !self.c.ignore_failed_read {
+                        self.c.errors += 1;
+                    }
+                    self.hard.remove(&(meta.dev(), meta.ino()));
+                    emit = false;
+                }
+            }
+            if !emit {
+                return;
             }
         }
-        if let Some(p) = data_path {
-            self.copy_file(&p, h.size);
+        let errors_before = self.c.errors;
+        if emit {
+            h.name = stored;
+            if !link.is_empty() {
+                link = transformed(self.c, &link, if ft.is_symlink() { 's' } else { 'h' });
+            }
+            if let Some((n, id)) = &self.c.owner {
+                h.uname = n.clone();
+                h.uid = *id;
+            }
+            if let Some((n, id)) = &self.c.group {
+                h.gname = n.clone();
+                h.gid = *id;
+            }
+            if self.c.numeric_owner {
+                h.uname.clear();
+                h.gname.clear();
+            }
+            if let Some(m) = &self.c.new_mode {
+                h.mode = apply_mode(m, h.mode, ft.is_dir()).unwrap_or(h.mode);
+            }
+            if let Some(t) = self.c.new_mtime {
+                h.mtime = t;
+            }
+            // long names are carried by GNU 'L'/'K' entries
+            if h.name.len() > 100 {
+                let n = h.name.clone();
+                self.long_entry(b'L', &n);
+            }
+            if link.len() > 100 {
+                let l = link.clone();
+                self.long_entry(b'K', &l);
+            }
+            let hb = build_header(&h, &h.name, &link);
+            self.write(&hb);
+            if self.c.verbose > 0 {
+                let line = lossy(&h.name);
+                if self.verbose_to_stderr {
+                    eprintln!("{}", line);
+                } else {
+                    println!("{}", line);
+                }
+            }
+            if let (Some(f), Some(p)) = (data, &data_path) {
+                self.copy_file(f, p, h.size);
+                if self.c.atime_preserve {
+                    set_atime(p, meta.atime());
+                }
+            }
         }
+        let cache_tag = ft.is_dir() && self.c.exclude_caches && fs::read(fs_path.join("CACHEDIR.TAG")).is_ok_and(|d| d.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"));
         if ft.is_dir() && !self.c.no_recursion && !(self.c.one_fs && !top && meta.dev() != start_dev) {
             let mut entries: Vec<OsString> = match fs::read_dir(fs_path) {
                 Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
@@ -1697,28 +1576,21 @@ impl<'a> Creator<'a> {
             if !base.ends_with(b"/") {
                 base.push(b'/');
             }
+            if cache_tag {
+                entries.retain(|e| e == "CACHEDIR.TAG");
+            }
             for e in entries {
                 let mut child = base.clone();
                 child.extend_from_slice(e.as_bytes());
                 self.archive(&fs_path.join(&e), &child, false, if top { meta.dev() } else { start_dev });
             }
         }
-        if self.c.remove_files && !top || (self.c.remove_files && top) {
-            let _ = if ft.is_dir() { fs::remove_dir(fs_path) } else { fs::remove_file(fs_path) };
+        if self.c.remove_files && self.c.errors == errors_before {
+            self.remove.push((fs_path.to_path_buf(), ft.is_dir()));
         }
     }
 
-    fn copy_file(&mut self, p: &Path, size: u64) {
-        let mut f = match File::open(p) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("tar: {}: Cannot open: {}", p.display(), io_msg(&e));
-                self.c.errors += 1;
-                // the header promised `size` bytes
-                self.write(&vec![0u8; ((size as usize) + BLOCK - 1) / BLOCK * BLOCK]);
-                return;
-            }
-        };
+    fn copy_file(&mut self, mut f: File, p: &Path, size: u64) {
         let mut left = size;
         let mut buf = vec![0u8; 1 << 16];
         while left > 0 {
@@ -1750,18 +1622,48 @@ impl<'a> Creator<'a> {
     }
 }
 
+/// -c, -r and -u
 fn do_create(c: &mut Cfg) {
+    let mode = c.mode.unwrap_or('c');
     if c.names.is_empty() {
+        if mode != 'c' {
+            return;
+        }
         fatal("Cowardly refusing to create an empty archive\nTry 'tar --help' or 'tar --usage' for more information.");
     }
     let comp = c.comp.unwrap_or(Comp::None);
     let file = c.file.clone();
-    let out = open_sink(file.as_deref(), comp);
-    let archive_id = file.as_deref().filter(|f| *f != "-").and_then(|f| fs::metadata(f).ok()).map(|m| (m.dev(), m.ino()));
     let to_stdout = matches!(file.as_deref(), None | Some("-"));
+    let mut newest = HashMap::new();
+    let mut start = 0;
+    let out = if mode == 'c' {
+        open_sink(file.as_deref(), comp, c.program.as_deref())
+    } else {
+        if to_stdout || c.comp.is_some() || c.program.is_some() {
+            fatal("Cannot update compressed archives or standard input");
+        }
+        let path = file.as_deref().unwrap();
+        let mut members = Vec::new();
+        start = archive_end(c, path, &mut members);
+        if mode == 'u' {
+            for (name, mtime) in members {
+                let t = newest.entry(name).or_insert(mtime);
+                *t = mtime.max(*t);
+            }
+        }
+        let opened = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).and_then(|mut f| {
+            f.set_len(start)?;
+            f.seek(SeekFrom::End(0))?;
+            Ok(f)
+        });
+        match opened {
+            Ok(f) => Sink::Plain(Box::new(BufWriter::with_capacity(1 << 16, f))),
+            Err(e) => fatal(&format!("{}: Cannot open: {}", path, io_msg(&e))),
+        }
+    };
+    let archive_id = file.as_deref().filter(|f| *f != "-").and_then(|f| fs::metadata(f).ok()).map(|m| (m.dev(), m.ino()));
     let names = std::mem::take(&mut c.names);
-    let verbose_stderr = to_stdout;
-    let mut cr = Creator { c, out, ids: Ids { users: None, groups: None }, hard: HashMap::new(), archive_id, bytes: 0, verbose_to_stderr: verbose_stderr };
+    let mut cr = Creator { c, out, ids: Ids { users: None, groups: None }, hard: HashMap::new(), archive_id, bytes: start, verbose_to_stderr: to_stdout, remove: Vec::new(), newest, checkpointed: 0 };
     for (dir, name) in &names {
         let fs_path = match dir {
             Some(d) => d.join(name),
@@ -1769,9 +1671,9 @@ fn do_create(c: &mut Cfg) {
         };
         cr.archive(&fs_path, name.as_bytes(), true, 0);
     }
-    // end of archive: two zero blocks, padded to a 10240-byte record like GNU tar
+    // end of archive: two zero blocks, padded to a whole record
     cr.write(&[0u8; BLOCK * 2]);
-    let rec = 10240;
+    let rec = cr.c.record;
     let pad = (rec - (cr.bytes as usize % rec)) % rec;
     if pad > 0 {
         cr.write(&vec![0u8; pad]);
@@ -1781,6 +1683,22 @@ fn do_create(c: &mut Cfg) {
     }
     if cr.c.totals {
         eprintln!("Total bytes written: {} ({})", cr.bytes, human(cr.bytes));
+    }
+    if cr.c.verify {
+        if to_stdout || cr.c.comp.is_some() || cr.c.program.is_some() {
+            fatal("Cannot verify compressed or stdout/stdin archives");
+        }
+        cr.c.names = names;
+        cr.c.mode = Some('d');
+        do_read(cr.c);
+        cr.c.names.clear();
+    }
+    for (path, is_dir) in &cr.remove {
+        let res = if *is_dir { fs::remove_dir(path) } else { fs::remove_file(path) };
+        if let Err(e) = res {
+            eprintln!("tar: {}: Cannot remove: {}", path.display(), io_msg(&e));
+            cr.c.errors += 1;
+        }
     }
 }
 
@@ -1831,27 +1749,431 @@ fn skip(r: &mut dyn Read, mut n: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn read_data(r: &mut dyn Read, size: u64) -> io::Result<Vec<u8>> {
-    if size > (1 << 26) {
-        return Err(bad("extended header too large"));
-    }
-    let mut v = vec![0u8; size as usize];
-    r.read_exact(&mut v)?;
-    skip(r, (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64)?;
-    Ok(v)
-}
-
 fn strip_name(c: &Cfg, name: &[u8]) -> Option<Vec<u8>> {
     let mut parts: Vec<&[u8]> = name.split(|&b| b == b'/').filter(|p| !p.is_empty() && *p != b".").collect();
     if parts.len() <= c.strip {
         return None;
     }
     parts.drain(..c.strip);
-    let mut out = parts.join(&b'/');
-    if name.ends_with(b"/") {
-        out.push(b'/');
+    // no trailing slash: "link/" would make the system follow a symlink
+    Some(parts.join(&b'/'))
+}
+
+fn padded(n: u64) -> u64 {
+    n.div_ceil(BLOCK as u64).saturating_mul(BLOCK as u64)
+}
+
+struct Members {
+    zeros: u32,
+    global: Vec<(String, Vec<u8>)>,
+    ignore_zeros: bool,
+    first: bool,
+    /// bytes consumed so far, and the offset just past the last complete member
+    pos: u64,
+    end: u64,
+}
+
+struct Member {
+    h: Header,
+    /// every header byte of this member, for --delete and -A
+    raw: Vec<u8>,
+    /// bytes of body (with padding) still to be read
+    body: u64,
+}
+
+impl Members {
+    fn new(ignore_zeros: bool) -> Self {
+        Members { zeros: 0, global: Vec::new(), ignore_zeros, first: true, pos: 0, end: 0 }
     }
-    Some(out)
+
+    fn block(&mut self, r: &mut dyn Read, b: &mut [u8; BLOCK], raw: &mut Vec<u8>) -> io::Result<bool> {
+        let got = read_block(r, b)?;
+        if got {
+            self.pos += BLOCK as u64;
+            raw.extend_from_slice(b);
+        }
+        Ok(got)
+    }
+
+    fn next(&mut self, r: &mut dyn Read) -> io::Result<Option<Member>> {
+        let mut block = [0u8; BLOCK];
+        let mut raw = Vec::new();
+        let (mut long_name, mut long_link) = (None, None);
+        let mut pax: Vec<(String, Vec<u8>)> = Vec::new();
+        loop {
+            if !self.block(r, &mut block, &mut raw)? {
+                return Ok(None);
+            }
+            if block.iter().all(|&b| b == 0) {
+                raw.truncate(raw.len() - BLOCK);
+                self.zeros += 1;
+                if self.zeros >= 2 && !self.ignore_zeros {
+                    return Ok(None);
+                }
+                continue;
+            }
+            self.zeros = 0;
+            let mut h = match parse_header(&block) {
+                Ok(h) => h,
+                Err(e) if self.first => return Err(e),
+                Err(_) => return Err(bad("Damaged header in archive")),
+            };
+            self.first = false;
+            if matches!(h.typeflag, b'L' | b'K' | b'x' | b'g') {
+                if h.size > (1 << 26) {
+                    return Err(bad("extended header too large"));
+                }
+                let mut data = Vec::new();
+                for _ in 0..h.size.div_ceil(BLOCK as u64) {
+                    let mut b = [0u8; BLOCK];
+                    if !self.block(r, &mut b, &mut raw)? {
+                        return Err(bad("Unexpected EOF in archive"));
+                    }
+                    data.extend_from_slice(&b);
+                }
+                data.truncate(h.size as usize);
+                match h.typeflag {
+                    b'L' => long_name = Some(cstr(&data).to_vec()),
+                    b'K' => long_link = Some(cstr(&data).to_vec()),
+                    b'x' => pax = parse_pax(&data),
+                    _ => self.global = parse_pax(&data),
+                }
+                continue;
+            }
+            if let Some(n) = long_name.take() {
+                h.name = n;
+            }
+            if let Some(l) = long_link.take() {
+                h.link = l;
+            }
+            let (mut major, mut real, mut map, mut sparse_name, mut offset) = (0u64, None, Vec::new(), None, 0u64);
+            for (k, v) in self.global.iter().chain(pax.iter()) {
+                let s = String::from_utf8_lossy(v).into_owned();
+                let n = s.parse::<u64>().ok();
+                match k.as_str() {
+                    "path" => h.name = v.clone(),
+                    "linkpath" => h.link = v.clone(),
+                    "size" => h.size = n.unwrap_or(h.size),
+                    "mtime" => h.mtime = s.split('.').next().and_then(|x| x.parse().ok()).unwrap_or(h.mtime),
+                    "uid" => h.uid = n.unwrap_or(h.uid),
+                    "gid" => h.gid = n.unwrap_or(h.gid),
+                    "uname" => h.uname = s,
+                    "gname" => h.gname = s,
+                    "GNU.sparse.major" => major = n.unwrap_or(0),
+                    "GNU.sparse.name" => sparse_name = Some(v.clone()),
+                    "GNU.sparse.size" | "GNU.sparse.realsize" => real = n,
+                    "GNU.sparse.offset" => offset = n.unwrap_or(0),
+                    "GNU.sparse.numbytes" => map.push((offset, n.unwrap_or(0))),
+                    "GNU.sparse.map" => {
+                        let v: Vec<u64> = s.split(',').filter_map(|x| x.parse().ok()).collect();
+                        map = v.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(n) = sparse_name {
+                h.name = n;
+            }
+            if h.typeflag == b'S' {
+                // old GNU sparse: 4 entries in the header, 21 in each extension block
+                let mut add = |e: &[u8]| {
+                    let (o, l) = (parse_num(&e[..12]).unwrap_or(0) as u64, parse_num(&e[12..]).unwrap_or(0) as u64);
+                    if e[0] != 0 {
+                        map.push((o, l));
+                    }
+                };
+                block[386..482].chunks_exact(24).for_each(&mut add);
+                real = Some(parse_num(&block[483..495]).unwrap_or(0) as u64);
+                let mut more = block[482] != 0;
+                while more {
+                    let mut b = [0u8; BLOCK];
+                    if !self.block(r, &mut b, &mut raw)? {
+                        return Err(bad("Unexpected EOF in archive"));
+                    }
+                    b[..504].chunks_exact(24).for_each(&mut add);
+                    more = b[504] != 0;
+                }
+                h.typeflag = b'0';
+            }
+            let data_follows = !matches!(h.typeflag, b'1' | b'2' | b'3' | b'4' | b'5' | b'6');
+            let mut body = if data_follows { padded(h.size) } else { 0 };
+            if major == 1 {
+                // pax 1.0: the map is text at the start of the member data
+                let mut text: Vec<u8> = Vec::new();
+                loop {
+                    let nums: Vec<u64> = text.split(|&b| b == b'\n').filter_map(|x| std::str::from_utf8(x).ok()?.parse().ok()).collect();
+                    let complete = text.iter().filter(|&&b| b == b'\n').count() as u64;
+                    if let Some(&count) = nums.first() {
+                        if complete > count.saturating_mul(2) {
+                            map = nums[1..1 + 2 * count as usize].chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                            break;
+                        }
+                    }
+                    let mut b = [0u8; BLOCK];
+                    if body < BLOCK as u64 || text.len() > (1 << 24) || !self.block(r, &mut b, &mut raw)? {
+                        return Err(bad("Malformed sparse map"));
+                    }
+                    body -= BLOCK as u64;
+                    h.size = h.size.saturating_sub(BLOCK as u64);
+                    text.extend_from_slice(&b);
+                }
+            }
+            if let Some(real) = real {
+                let mut at = 0u64;
+                let mut total = 0u64;
+                for &(o, l) in &map {
+                    if o < at || o.checked_add(l).is_none_or(|e| e > real) {
+                        return Err(bad("Malformed sparse map"));
+                    }
+                    at = o + l;
+                    total += l;
+                }
+                if total != h.size {
+                    return Err(bad("Malformed sparse map"));
+                }
+                h.sparse = Some((map, real));
+            }
+            self.end = self.pos.saturating_add(body);
+            return Ok(Some(Member { h, raw, body }));
+        }
+    }
+
+    /// Accounts for a body that the caller has consumed.
+    fn consumed(&mut self, body: u64) {
+        self.pos = self.pos.saturating_add(body);
+    }
+}
+
+enum Piece<'a> {
+    Data(&'a [u8]),
+    Hole(u64),
+}
+
+/// Reads the body of a file member (and its padding), expanding sparse maps.
+fn read_body(r: &mut dyn Read, h: &Header, f: &mut dyn FnMut(Piece) -> io::Result<()>) -> io::Result<()> {
+    let mut buf = vec![0u8; 1 << 16];
+    let mut copy = |r: &mut dyn Read, mut left: u64, f: &mut dyn FnMut(Piece) -> io::Result<()>| -> io::Result<()> {
+        while left > 0 {
+            let want = (buf.len() as u64).min(left) as usize;
+            let n = r.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected EOF in archive"));
+            }
+            f(Piece::Data(&buf[..n]))?;
+            left -= n as u64;
+        }
+        Ok(())
+    };
+    match &h.sparse {
+        None => copy(r, h.size, f)?,
+        Some((map, real)) => {
+            let mut at = 0;
+            for &(o, l) in map {
+                f(Piece::Hole(o - at))?;
+                copy(r, l, f)?;
+                at = o + l;
+            }
+            f(Piece::Hole(real - at))?;
+        }
+    }
+    skip(r, padded(h.size) - h.size)
+}
+
+/// Offset where new members go in an existing uncompressed archive; lists its members.
+fn archive_end(c: &Cfg, path: &str, members: &mut Vec<(Vec<u8>, i64)>) -> u64 {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
+        Err(e) => fatal(&format!("{}: Cannot open: {}", path, io_msg(&e))),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut r = BufReader::new(f);
+    let mut it = Members::new(c.ignore_zeros);
+    loop {
+        match it.next(&mut r) {
+            Ok(Some(m)) => {
+                if it.end > len || r.seek_relative(m.body as i64).is_err() {
+                    fatal("Unexpected EOF in archive");
+                }
+                it.consumed(m.body);
+                members.push((m.h.name, m.h.mtime));
+            }
+            Ok(None) => return it.end,
+            Err(e) => fatal(&io_msg(&e)),
+        }
+    }
+}
+
+fn copy_exact(r: &mut dyn Read, w: &mut dyn Write, n: u64) -> io::Result<()> {
+    if io::copy(&mut r.take(n), w)? != n {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected EOF in archive"));
+    }
+    Ok(())
+}
+
+/// --delete and -A: rewrite an uncompressed archive through a temporary file.
+fn do_rewrite(c: &mut Cfg) -> io::Result<()> {
+    if c.comp.is_some() || c.program.is_some() {
+        fatal("Cannot update compressed archives");
+    }
+    let delete = c.mode == Some('D');
+    let file = c.file.clone().filter(|f| f != "-");
+    if !delete && file.is_none() {
+        fatal("-A needs an archive given with -f");
+    }
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    if let Some(f) = &file {
+        inputs.push(PathBuf::from(f));
+    }
+    if !delete {
+        inputs.extend(c.names.iter().map(|(d, n)| d.as_ref().map_or_else(|| PathBuf::from(n), |d| d.join(n))));
+    }
+    let tmp = file.as_ref().map(|f| format!("{}.tmp{}", f, std::process::id()));
+    let mut out: Box<dyn Write> = match &tmp {
+        Some(t) => Box::new(BufWriter::new(fs::OpenOptions::new().write(true).create_new(true).open(t)?)),
+        None => Box::new(BufWriter::new(io::stdout())),
+    };
+    let mut seen = HashSet::new();
+    let mut written = 0u64;
+    let mut result = Ok(());
+    let count = if delete && file.is_none() { 1 } else { inputs.len() };
+    for k in 0..count {
+        result = (|| -> io::Result<()> {
+            let mut r: Box<dyn Read> = match inputs.get(k) {
+                Some(p) => Box::new(BufReader::new(File::open(p)?)),
+                None => Box::new(io::stdin()),
+            };
+            let mut it = Members::new(c.ignore_zeros);
+            while let Some(m) = it.next(&mut *r)? {
+                if delete && !c.names.is_empty() && wanted(c, &m.h.name, &mut seen) {
+                    skip(&mut *r, m.body)?;
+                } else {
+                    out.write_all(&m.raw)?;
+                    copy_exact(&mut *r, &mut *out, m.body)?;
+                    written += m.raw.len() as u64 + m.body;
+                }
+                it.consumed(m.body);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            break;
+        }
+    }
+    let result = result.and_then(|_| {
+        let rec = c.record as u64;
+        let total = written + 2 * BLOCK as u64;
+        out.write_all(&vec![0u8; (2 * BLOCK as u64 + (rec - total % rec) % rec) as usize])?;
+        out.flush()?;
+        if let (Some(t), Some(f)) = (&tmp, &file) {
+            fs::set_permissions(t, fs::metadata(f)?.permissions())?;
+            fs::rename(t, f)?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        if let Some(t) = &tmp {
+            let _ = fs::remove_file(t);
+        }
+    } else if delete {
+        for (idx, (_, n)) in c.names.iter().enumerate() {
+            if !seen.contains(&idx) {
+                eprintln!("tar: {}: Not found in archive", n);
+                c.errors += 1;
+            }
+        }
+    }
+    result
+}
+
+/// -d
+fn compare(c: &Cfg, root: &Path, h: &Header, name: &[u8], r: &mut dyn Read) -> io::Result<bool> {
+    let path = root.join(OsStr::from_bytes(name));
+    let shown = lossy(name);
+    let is_data = !matches!(h.typeflag, b'1' | b'2' | b'3' | b'4' | b'5' | b'6');
+    let mut same = true;
+    let mut report = |what: &str| {
+        println!("{}: {}", shown, what);
+        same = false;
+    };
+    let meta = fs::symlink_metadata(&path);
+    let mut content_checked = false;
+    match &meta {
+        Err(e) => {
+            eprintln!("tar: {}: Warning: Cannot stat: {}", shown, io_msg(e));
+            report("Cannot compare");
+        }
+        Ok(m) => {
+            let ft = m.file_type();
+            let type_ok = match h.typeflag {
+                b'5' => ft.is_dir(),
+                b'2' => ft.is_symlink(),
+                b'3' => ft.is_char_device(),
+                b'4' => ft.is_block_device(),
+                b'6' => ft.is_fifo(),
+                _ => ft.is_file(),
+            };
+            if !type_ok {
+                report("File type differs");
+            } else if h.typeflag == b'2' {
+                if fs::read_link(&path).map(|l| l.into_os_string().into_vec()).ok().as_deref() != Some(&h.link[..]) {
+                    report("Symlink differs");
+                }
+            } else if h.typeflag == b'1' {
+                let other = fs::symlink_metadata(root.join(OsStr::from_bytes(&h.link)));
+                if !other.is_ok_and(|o| (o.dev(), o.ino()) == (m.dev(), m.ino())) {
+                    report("Not linked");
+                }
+            } else {
+                if m.mode() & 0o7777 != h.mode & 0o7777 {
+                    report("Mode differs");
+                }
+                if m.uid() as u64 != h.uid && c.owner.is_none() {
+                    report("Uid differs");
+                }
+                if m.gid() as u64 != h.gid && c.group.is_none() {
+                    report("Gid differs");
+                }
+                if is_data {
+                    if m.mtime() != h.mtime {
+                        report("Mod time differs");
+                    }
+                    if m.len() != h.sparse.as_ref().map_or(h.size, |s| s.1) {
+                        report("Size differs");
+                    } else {
+                        let mut f = File::open(&path)?;
+                        let mut equal = true;
+                        let mut buf = vec![0u8; 1 << 16];
+                        read_body(r, h, &mut |p| {
+                            match p {
+                                Piece::Data(d) => {
+                                    f.read_exact(&mut buf[..d.len()])?;
+                                    equal &= buf[..d.len()] == *d;
+                                }
+                                Piece::Hole(mut n) => {
+                                    while n > 0 {
+                                        let k = (buf.len() as u64).min(n) as usize;
+                                        f.read_exact(&mut buf[..k])?;
+                                        equal &= buf[..k].iter().all(|&b| b == 0);
+                                        n -= k as u64;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        content_checked = true;
+                        if !equal {
+                            report("Contents differ");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_data && !content_checked {
+        skip(r, padded(h.size))?;
+    }
+    Ok(same)
 }
 
 fn set_times(path: &Path, mtime: i64, follow: bool) {
@@ -1862,6 +2184,17 @@ fn set_times(path: &Path, mtime: i64, follow: bool) {
     ];
     unsafe {
         libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), ts.as_ptr(), if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW });
+    }
+}
+
+fn set_atime(path: &Path, atime: i64) {
+    let Ok(cp) = CString::new(path.as_os_str().as_bytes()) else { return };
+    let ts = [
+        libc::timespec { tv_sec: atime as libc::time_t, tv_nsec: 0 },
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT as _ },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), ts.as_ptr(), 0);
     }
 }
 
@@ -1879,7 +2212,6 @@ struct Extractor<'a> {
     is_root: bool,
     umask: u32,
     dir_fixups: Vec<(PathBuf, u32, i64, u64, u64)>,
-    made_dirs: HashSet<PathBuf>,
 }
 
 impl<'a> Extractor<'a> {
@@ -1888,23 +2220,45 @@ impl<'a> Extractor<'a> {
         self.c.errors += 1;
     }
 
-    /// Creates missing parent directories and refuses to write through symlinks that leave
-    /// the extraction root.
+    fn inside_root(&self, p: &Path) -> bool {
+        let dot = |p: &Path| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() };
+        matches!((fs::canonicalize(dot(p)), fs::canonicalize(dot(&self.root))), (Ok(a), Ok(b)) if a.starts_with(&b))
+    }
+
+    /// True if no symlink between the root and `dir` leads outside the root. Checked before
+    /// anything is created, so that not even directories appear outside.
+    fn safe_dir(&self, dir: &Path) -> bool {
+        if self.c.absolute {
+            return true;
+        }
+        let Ok(rel) = dir.strip_prefix(&self.root) else { return dir.as_os_str().is_empty() };
+        let mut cur = self.root.clone();
+        for part in rel.components() {
+            cur.push(part);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() && !self.inside_root(&cur) => return false,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        true
+    }
+
+    fn refuse(&mut self, target: &Path) {
+        eprintln!("tar: {}: Cannot open: Not extracting through a symbolic link that leaves the destination", target.display());
+        self.c.errors += 1;
+    }
+
+    /// Creates missing parent directories.
     fn prepare_parent(&mut self, target: &Path) -> bool {
         let Some(parent) = target.parent() else { return true };
-        if !parent.as_os_str().is_empty() && !self.made_dirs.contains(parent) {
-            if let Err(e) = fs::create_dir_all(parent) {
-                if !parent.is_dir() {
-                    self.err(parent, "Cannot mkdir", &e);
-                    return false;
-                }
-            }
-            self.made_dirs.insert(parent.to_path_buf());
+        if !self.safe_dir(parent) {
+            self.refuse(target);
+            return false;
         }
-        if let (Ok(real_parent), Ok(real_root)) = (fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent }), fs::canonicalize(&self.root)) {
-            if !real_parent.starts_with(&real_root) {
-                eprintln!("tar: {}: Cannot open: Not extracting through a symbolic link that leaves the destination", target.display());
-                self.c.errors += 1;
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                self.err(parent, "Cannot mkdir", &e);
                 return false;
             }
         }
@@ -1914,36 +2268,31 @@ impl<'a> Extractor<'a> {
     fn extract(&mut self, h: &Header, name: &[u8], r: &mut dyn Read) -> io::Result<()> {
         let rel = PathBuf::from(OsStr::from_bytes(name));
         let target = self.root.join(&rel);
-        let is_data = matches!(h.typeflag, b'0' | 0 | b'7');
+        let is_data = !matches!(h.typeflag, b'1' | b'2' | b'3' | b'4' | b'5' | b'6');
         if self.c.to_stdout {
             if is_data {
-                let mut left = h.size;
-                let mut buf = vec![0u8; 1 << 16];
                 let mut so = io::stdout().lock();
-                while left > 0 {
-                    let want = (buf.len() as u64).min(left) as usize;
-                    let n = r.read(&mut buf[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected EOF in archive"));
-                    }
-                    so.write_all(&buf[..n])?;
-                    left -= n as u64;
-                }
-                skip(r, (BLOCK as u64 - h.size % BLOCK as u64) % BLOCK as u64)?;
+                read_body(r, h, &mut |p| match p {
+                    Piece::Data(d) => so.write_all(d),
+                    Piece::Hole(n) => io::copy(&mut io::repeat(0).take(n), &mut so).map(|_| ()),
+                })?;
             }
             return Ok(());
         }
-        let skip_body = |r: &mut dyn Read| -> io::Result<()> {
-            if is_data || h.size > 0 && !matches!(h.typeflag, b'1' | b'2' | b'5') {
-                skip(r, (h.size + BLOCK as u64 - 1) / BLOCK as u64 * BLOCK as u64)
-            } else {
-                Ok(())
-            }
-        };
+        let skip_body = |r: &mut dyn Read| -> io::Result<()> { if is_data { skip(r, padded(h.size)) } else { Ok(()) } };
         if !self.prepare_parent(&target) {
             return skip_body(r);
         }
         let exists = fs::symlink_metadata(&target).is_ok();
+        if exists && h.typeflag != b'5' {
+            if self.c.skip_old {
+                return skip_body(r);
+            }
+            if self.c.keep_newer && fs::symlink_metadata(&target).is_ok_and(|m| m.mtime() >= h.mtime) {
+                eprintln!("tar: Current '{}' is newer or same age", target.display());
+                return skip_body(r);
+            }
+        }
         if exists && self.c.keep_old && h.typeflag != b'5' {
             eprintln!("tar: {}: Cannot open: File exists", target.display());
             self.c.errors += 1;
@@ -1952,6 +2301,15 @@ impl<'a> Extractor<'a> {
         let mode = if self.c.preserve || self.is_root { h.mode & 0o7777 } else { h.mode & 0o777 & !self.umask };
         match h.typeflag {
             b'5' => {
+                // a symlink where a directory belongs is replaced, never followed
+                if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                    if !self.c.keep_dir_symlink {
+                        let _ = fs::remove_file(&target);
+                    } else if !self.safe_dir(&target) {
+                        self.refuse(&target);
+                        return Ok(());
+                    }
+                }
                 match fs::create_dir(&target) {
                     Ok(()) => {}
                     Err(e) if target.is_dir() => {
@@ -1962,7 +2320,6 @@ impl<'a> Extractor<'a> {
                         return Ok(());
                     }
                 }
-                self.made_dirs.insert(target.clone());
                 // permissions/time are applied after the contents are in place
                 let own = h.mode & 0o7777;
                 let m = if self.c.preserve || self.is_root { own } else { own & 0o777 & !self.umask };
@@ -1983,6 +2340,12 @@ impl<'a> Extractor<'a> {
             b'1' => {
                 let Some(link_name) = strip_name(self.c, &h.link) else { return Ok(()) };
                 let src = self.root.join(OsStr::from_bytes(&link_name));
+                let climbs = link_name.split(|&b| b == b'/').any(|p| p == b"..");
+                if !self.c.absolute && (climbs || !src.parent().is_some_and(|p| self.safe_dir(p))) {
+                    eprintln!("tar: {}: Cannot hard link: target '{}' is outside the destination", target.display(), lossy(&h.link));
+                    self.c.errors += 1;
+                    return Ok(());
+                }
                 if exists {
                     let _ = fs::remove_file(&target);
                 }
@@ -2022,23 +2385,20 @@ impl<'a> Extractor<'a> {
                         return skip_body(r);
                     }
                 };
-                let mut left = h.size;
-                let mut buf = vec![0u8; 1 << 16];
                 let mut werr = None;
-                while left > 0 {
-                    let want = (buf.len() as u64).min(left) as usize;
-                    let n = r.read(&mut buf[..want])?;
-                    if n == 0 {
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Unexpected EOF in archive"));
-                    }
+                read_body(r, h, &mut |p| {
                     if werr.is_none() {
-                        if let Err(e) = f.write_all(&buf[..n]) {
-                            werr = Some(e);
-                        }
+                        let res = match p {
+                            Piece::Data(d) => f.write_all(d),
+                            Piece::Hole(n) => f.seek(SeekFrom::Current(n as i64)).map(|_| ()),
+                        };
+                        werr = res.err();
                     }
-                    left -= n as u64;
+                    Ok(())
+                })?;
+                if let (None, Some((_, real))) = (&werr, &h.sparse) {
+                    werr = f.set_len(*real).err();
                 }
-                skip(r, (BLOCK as u64 - h.size % BLOCK as u64) % BLOCK as u64)?;
                 drop(f);
                 if let Some(e) = werr {
                     self.err(&target, "Cannot write", &e);
@@ -2083,124 +2443,76 @@ impl ModeCompat for fs::OpenOptions {
     }
 }
 
-fn do_read(c: &mut Cfg, extract: bool) {
-    let mut src = open_source(c.file.as_deref(), c.comp.unwrap_or(Comp::None));
-    let root = c.dirs.last().cloned().unwrap_or_else(|| PathBuf::from("."));
-    if extract {
-        if let Some(d) = c.dirs.last() {
-            let _ = d;
+/// -x, -t and -d
+fn do_read(c: &mut Cfg) {
+    let extract = c.mode == Some('x');
+    let diff = c.mode == Some('d');
+    let mut src = open_source(c.file.as_deref(), c.comp.unwrap_or(Comp::None), c.program.as_deref());
+    let mut root = c.dirs.last().cloned().unwrap_or_else(|| PathBuf::from("."));
+    // --one-top-level[=DIR]
+    let top = c.one_top_level.clone().filter(|_| extract).map(|d| {
+        if !d.is_empty() {
+            return d;
+        }
+        let base = c.file.as_deref().and_then(|f| Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match base.find(".tar").or_else(|| base.rfind('.')) {
+            Some(i) if i > 0 => base[..i].to_string(),
+            _ => fatal("--one-top-level: cannot derive a directory name from the archive name"),
+        }
+    });
+    if let Some(t) = &top {
+        root = root.join(t);
+        if let Err(e) = fs::create_dir_all(&root) {
+            fatal(&format!("{}: Cannot mkdir: {}", root.display(), io_msg(&e)));
         }
     }
-    let mut ex = Extractor { is_root: unsafe { libc::geteuid() } == 0, umask: umask(), root, c, dir_fixups: Vec::new(), made_dirs: HashSet::new() };
-    let mut ids = Ids { users: None, groups: None };
+    let mut ex = Extractor { is_root: unsafe { libc::geteuid() } == 0, umask: umask(), root, c, dir_fixups: Vec::new() };
+    let mut it = Members::new(ex.c.ignore_zeros);
     let mut seen: HashSet<usize> = HashSet::new();
-    let mut global: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut long_name: Option<Vec<u8>> = None;
-    let mut long_link: Option<Vec<u8>> = None;
-    let mut pax: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut zero_blocks = 0;
+    let mut occurrences: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut ugswidth = 19usize;
     let mut stdout = BufWriter::new(io::stdout());
-    let mut block = [0u8; BLOCK];
-    let mut total_bytes = 0u64;
-    let mut first = true;
+    let mut checkpointed = 0;
+    let mut broken = false;
+    let mut differs = false;
     loop {
-        match read_block(&mut *src, &mut block) {
-            Ok(true) => {}
-            Ok(false) => break,
+        let m = match it.next(&mut *src.r) {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
             Err(e) => {
                 eprintln!("tar: {}", io_msg(&e));
                 ex.c.errors += 1;
+                broken = true;
                 break;
-            }
-        }
-        total_bytes += BLOCK as u64;
-        if block.iter().all(|&b| b == 0) {
-            zero_blocks += 1;
-            if zero_blocks >= 2 {
-                break;
-            }
-            continue;
-        }
-        zero_blocks = 0;
-        let mut h = match parse_header(&block) {
-            Ok(h) => h,
-            Err(e) => {
-                if first {
-                    eprintln!("tar: {}", io_msg(&e));
-                    eprintln!("tar: Error is not recoverable: exiting now");
-                } else {
-                    eprintln!("tar: Skipping to next header");
-                    eprintln!("tar: Exiting with failure status due to previous errors");
-                }
-                std::process::exit(2);
             }
         };
-        first = false;
-        match h.typeflag {
-            b'L' | b'K' | b'x' | b'g' => {
-                let data = match read_data(&mut *src, h.size) {
-                    Ok(d) => d,
-                    Err(e) => fatal(&io_msg(&e)),
-                };
-                match h.typeflag {
-                    b'L' => long_name = Some(cstr(&data).to_vec()),
-                    b'K' => long_link = Some(cstr(&data).to_vec()),
-                    b'x' => pax = parse_pax(&data),
-                    _ => global = parse_pax(&data),
-                }
-                continue;
-            }
-            _ => {}
-        }
-        // apply long names and pax overrides
-        if let Some(n) = long_name.take() {
-            h.name = n;
-        }
-        if let Some(l) = long_link.take() {
-            h.link = l;
-        }
-        for (k, v) in global.iter().chain(pax.iter()) {
-            let s = String::from_utf8_lossy(v).into_owned();
-            match k.as_str() {
-                "path" => h.name = v.clone(),
-                "linkpath" => h.link = v.clone(),
-                "size" => h.size = s.parse().unwrap_or(h.size),
-                "mtime" => h.mtime = s.split('.').next().and_then(|x| x.parse().ok()).unwrap_or(h.mtime),
-                "uid" => h.uid = s.parse().unwrap_or(h.uid),
-                "gid" => h.gid = s.parse().unwrap_or(h.gid),
-                "uname" => h.uname = s,
-                "gname" => h.gname = s,
-                _ => {}
-            }
-        }
-        pax.clear();
-        let data_follows = !matches!(h.typeflag, b'1' | b'2' | b'3' | b'4' | b'5' | b'6');
-        let body_blocks = if data_follows { (h.size + BLOCK as u64 - 1) / BLOCK as u64 * BLOCK as u64 } else { 0 };
-        total_bytes += body_blocks;
+        let Member { h, body, .. } = m;
+        it.consumed(body);
+        checkpoint(ex.c, it.pos / ex.c.record as u64, &mut checkpointed, "Read");
 
-        let selected = wanted(ex.c, &h.name, &mut seen);
-        if !selected {
-            if let Err(e) = skip(&mut *src, body_blocks) {
-                eprintln!("tar: {}", io_msg(&e));
-                ex.c.errors += 1;
-                break;
+        let mut selected = wanted(ex.c, &h.name, &mut seen);
+        if selected {
+            if let Some(n) = ex.c.occurrence {
+                let count = occurrences.entry(h.name.clone()).or_insert(0);
+                *count += 1;
+                selected = *count == n;
             }
-            continue;
         }
-        if !extract {
-            // list
+        let shown = if ex.c.show_transformed { transformed(ex.c, &h.name, 'r') } else { h.name.clone() };
+        let mut failed: io::Result<()> = Ok(());
+        if !selected {
+            failed = skip(&mut *src.r, body);
+        } else if !extract && !diff {
             if ex.c.verbose > 0 {
                 let user = if h.uname.is_empty() || ex.c.numeric_owner { h.uid.to_string() } else { h.uname.clone() };
                 let group = if h.gname.is_empty() || ex.c.numeric_owner { h.gid.to_string() } else { h.gname.clone() };
-                let _ = &mut ids;
                 let ug = format!("{}/{}", user, group);
-                let size = if matches!(h.typeflag, b'3' | b'4') { format!("{},{}", h.devmajor, h.devminor) } else { h.size.to_string() };
+                let size = if matches!(h.typeflag, b'3' | b'4') { format!("{},{}", h.devmajor, h.devminor) } else { h.sparse.as_ref().map_or(h.size, |s| s.1).to_string() };
                 let w = ugswidth.max(ug.len() + 1 + size.len());
                 ugswidth = w;
                 let pad = w - ug.len() - size.len();
                 let mut line = format!("{} {}{}{} {} ", mode_string(&h, false), ug, " ".repeat(pad), size, strftime("%Y-%m-%d %H:%M", h.mtime));
-                line.push_str(&lossy(&h.name));
+                line.push_str(&lossy(&shown));
                 match h.typeflag {
                     b'2' => line.push_str(&format!(" -> {}", lossy(&h.link))),
                     b'1' => line.push_str(&format!(" link to {}", lossy(&h.link))),
@@ -2208,49 +2520,71 @@ fn do_read(c: &mut Cfg, extract: bool) {
                 }
                 let _ = writeln!(stdout, "{}", line);
             } else {
-                let _ = stdout.write_all(&h.name);
+                let _ = stdout.write_all(&shown);
                 let _ = stdout.write_all(b"\n");
             }
-            if let Err(e) = skip(&mut *src, body_blocks) {
-                eprintln!("tar: {}", io_msg(&e));
-                ex.c.errors += 1;
-                break;
+            failed = skip(&mut *src.r, body);
+        } else {
+            // extract or compare: transform, then sanitize the name
+            let mut h = h;
+            let mut name = transformed(ex.c, &h.name, 'r');
+            if !h.link.is_empty() {
+                h.link = transformed(ex.c, &h.link, if h.typeflag == b'2' { 's' } else { 'h' });
             }
-            continue;
-        }
-        // extract: sanitize the name
-        let mut name = h.name.clone();
-        if !ex.c.absolute {
-            let had_slash = name.first() == Some(&b'/');
-            while name.first() == Some(&b'/') {
-                name.remove(0);
+            if !ex.c.absolute {
+                let had_slash = name.first() == Some(&b'/');
+                while name.first() == Some(&b'/') {
+                    name.remove(0);
+                }
+                if had_slash {
+                    eprintln!("tar: Removing leading `/' from member names");
+                }
             }
-            if had_slash {
-                eprintln!("tar: Removing leading `/' from member names");
+            let stripped = strip_name(ex.c, &name);
+            let climbs = stripped.as_ref().is_some_and(|n| n.split(|&b| b == b'/').any(|p| p == b".."));
+            match stripped {
+                Some(mut name) if !(climbs && !ex.c.absolute) => {
+                    if let Some(t) = &top {
+                        // members that already start with the directory are not nested twice
+                        let prefix = format!("{}/", t);
+                        if name.starts_with(prefix.as_bytes()) {
+                            name.drain(..prefix.len());
+                        }
+                    }
+                    if !confirm(ex.c, if diff { "compare" } else { "extract" }, &shown) {
+                        failed = skip(&mut *src.r, body);
+                    } else {
+                        if ex.c.verbose > 0 {
+                            let _ = stdout.flush();
+                            if ex.c.to_stdout {
+                                eprintln!("{}", lossy(&shown));
+                            } else {
+                                println!("{}", lossy(&shown));
+                            }
+                        }
+                        if diff {
+                            match compare(ex.c, &ex.root, &h, &name, &mut *src.r) {
+                                Ok(same) => differs |= !same,
+                                Err(e) => failed = Err(e),
+                            }
+                        } else {
+                            failed = ex.extract(&h, &name, &mut *src.r);
+                        }
+                    }
+                }
+                _ => {
+                    if climbs {
+                        eprintln!("tar: {}: Member name contains '..'", lossy(&name));
+                        ex.c.errors += 1;
+                    }
+                    failed = skip(&mut *src.r, body);
+                }
             }
         }
-        let Some(name) = strip_name(ex.c, &name) else {
-            let _ = skip(&mut *src, body_blocks);
-            continue;
-        };
-        if name.split(|&b| b == b'/').any(|p| p == b"..") && !ex.c.absolute {
-            eprintln!("tar: {}: Member name contains '..'", lossy(&name));
-            ex.c.errors += 1;
-            let _ = skip(&mut *src, body_blocks);
-            continue;
-        }
-        if ex.c.verbose > 0 {
-            let _ = stdout.flush();
-            let line = lossy(&h.name);
-            if ex.c.to_stdout {
-                eprintln!("{}", line);
-            } else {
-                println!("{}", line);
-            }
-        }
-        if let Err(e) = ex.extract(&h, &name, &mut *src) {
+        if let Err(e) = failed {
             eprintln!("tar: {}", io_msg(&e));
             ex.c.errors += 1;
+            broken = true;
             break;
         }
     }
@@ -2258,6 +2592,11 @@ fn do_read(c: &mut Cfg, extract: bool) {
     let fix = std::mem::take(&mut ex.dir_fixups);
     let owner = ex.c.same_owner.unwrap_or(ex.is_root);
     for (path, mode, mtime, uid, gid) in fix.into_iter().rev() {
+        // a later member may have replaced the directory with a symlink
+        let still_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) || ex.c.keep_dir_symlink && path.is_dir();
+        if !still_dir || !ex.safe_dir(&path) {
+            continue;
+        }
         if owner {
             if let Ok(cp) = CString::new(path.as_os_str().as_bytes()) {
                 unsafe {
@@ -2271,19 +2610,23 @@ fn do_read(c: &mut Cfg, extract: bool) {
         }
     }
     let _ = stdout.flush();
-    let mut missing = false;
-    let names: Vec<(Option<PathBuf>, String)> = ex.c.names.clone();
-    for (idx, (_, n)) in names.iter().enumerate() {
-        if !seen.contains(&idx) {
-            eprintln!("tar: {}: Not found in archive", n);
-            missing = true;
+    if !broken {
+        if let Err(e) = src.finish() {
+            eprintln!("tar: {}", io_msg(&e));
+            ex.c.errors += 1;
         }
     }
-    if missing {
-        ex.c.errors += 1;
+    for (idx, (_, n)) in ex.c.names.iter().enumerate() {
+        if !seen.contains(&idx) {
+            eprintln!("tar: {}: Not found in archive", n);
+            ex.c.errors += 1;
+        }
     }
     if ex.c.totals && !extract {
-        eprintln!("Total bytes read: {} ({})", total_bytes, human(total_bytes));
+        eprintln!("Total bytes read: {} ({})", it.pos, human(it.pos));
+    }
+    if differs && ex.c.errors == 0 {
+        std::process::exit(1);
     }
 }
 
@@ -2293,11 +2636,17 @@ pub fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let mut c = parse_args();
+    if c.record == 0 {
+        c.record = 20 * BLOCK;
+    }
     match c.mode {
-        Some('c') => do_create(&mut c),
-        Some('x') => do_read(&mut c, true),
-        Some('t') => do_read(&mut c, false),
-        _ => unreachable!(),
+        Some('c' | 'r' | 'u') => do_create(&mut c),
+        Some('x' | 't' | 'd') => do_read(&mut c),
+        _ => {
+            if let Err(e) = do_rewrite(&mut c) {
+                fatal(&io_msg(&e));
+            }
+        }
     }
     if c.errors > 0 {
         eprintln!("tar: Exiting with failure status due to previous errors");
@@ -2309,29 +2658,26 @@ pub fn main() {
 mod tests {
     use super::*;
 
-    fn roundtrip(data: &[u8]) {
-        let mut w = GzWriter::new(Vec::new());
-        w.write_all(data).unwrap();
-        let gz = w.finish().unwrap();
+    #[test]
+    fn gzip_members() {
+        let mut gz = Vec::new();
+        for part in [&b"hello "[..], b"world"] {
+            let mut w = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            w.write_all(part).unwrap();
+            w.finish().unwrap();
+        }
+        gz.extend_from_slice(&[0; 100]);
         let mut out = Vec::new();
-        GzReader::new(BufReader::new(&gz[..])).read_to_end(&mut out).unwrap();
-        assert_eq!(out, data);
+        GzReader { d: Some(flate2::bufread::GzDecoder::new(&gz[..])) }.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
     }
 
     #[test]
-    fn gzip_roundtrip() {
-        roundtrip(b"");
-        roundtrip(b"a");
-        roundtrip(b"hello hello hello hello hello world");
-        let big: Vec<u8> = (0..1_000_000u32).map(|i| ((i * 7) ^ (i >> 5)) as u8).collect();
-        roundtrip(&big);
-        let rep: Vec<u8> = b"abcdefghij".iter().cycle().take(700_000).copied().collect();
-        roundtrip(&rep);
-    }
-
-    #[test]
-    fn crc() {
-        assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+    fn modes_and_transforms() {
+        assert_eq!(apply_mode("u+x,go-r", 0o644, false), Some(0o700));
+        assert_eq!(apply_mode("a=rX", 0o600, true), Some(0o555));
+        let t = Transform::parse("s/\\(a\\)b/\\1&/;s,x,y,g");
+        assert_eq!(t[1].apply(&t[0].apply(b"abxx")), b"aabyy");
     }
 
     #[test]
